@@ -1,1 +1,94 @@
 # verilog-agent
+
+一个用验证结果驱动检索和修复的 Python Agent。输入自然语言规格、顶层模块名和自检测试台，输出通过所给仿真与 Yosys 综合检查的 RTL，以及可回放的执行轨迹。
+
+## 在本机运行
+
+Linux 下使用 Python 3.11+。以下为 Debian / Ubuntu 示例，需能在 PATH 中找到 `iverilog`、`vvp` 和 `yosys`。
+
+```bash
+git clone https://github.com/dajnb/verilog-agent.git
+cd verilog-agent
+sudo apt-get update
+sudo apt-get install -y python3-venv iverilog yosys
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev]'
+verilog-agent demo
+verilog-agent replay
+pytest -q
+```
+
+也可以在仓库根目录用 Docker 跑一次演示。
+
+```bash
+docker build -t verilog-agent .
+docker run --rm --network none verilog-agent demo
+```
+
+默认容器退出后会删除轨迹。需要保存时，先创建可写的 runs 目录，再使用 `docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD/runs:/app/runs" verilog-agent demo`。若构建环境使用私有 CA，可给 build 加上 `--secret id=ca,src=/etc/ssl/certs/ca-certificates.crt`。
+
+## 演示时看什么
+
+`demo` 使用确定性的模型替身和预置错误 RTL，真实运行 BM25Plus、Icarus Verilog 和 Yosys。无需模型密钥。
+
+1. 首轮检索中，通用扩宽提示 `widen` 位居第一。错误代码用 0 填充高位。
+2. 输入 `ff` 时，测试台报告 `expected=ffff actual=00ff`。解析器给出 `sign_extension` 假设。
+3. 保留原始规格，查询增加错误类型和信号名。类型权重从 0.5 提高到 5.9，`sign` 升至第一。模型替身取出其中的参考表达式，生成文字替换补丁。
+4. 编排器确认旧片段在当前版本只出现一次，应用补丁并重跑原测试。回归测试枚举全部 256 种 8 位输入，最后运行 Yosys `synth` 和 `check -assert`。
+
+`verilog-agent demo --max-repairs 0` 可演示修复预算耗尽，预期非零退出。`--diagnostic-only` 保留首轮检索，关闭修复阶段的重新检索。模型替身的结果仅用于检查流程，测量检索收益时应使用真实模型和独立任务集。
+
+## 使用真实 LLM
+
+`run` 通过 OpenAI Python SDK 调用支持 Chat Completions 和严格 JSON Schema 的模型。模型抽取规格、生成 RTL、提出补丁，Python 控制工具和验收。设置环境变量后执行以下命令。
+
+```bash
+# 使用已配置 OPENAI_API_KEY 的 OpenAI 服务
+export OPENAI_MODEL=gpt-4.1-mini
+verilog-agent run
+verilog-agent run --seed src/verilog_agent/examples/broken.v
+verilog-agent replay
+```
+
+也可以接入本地 llama.cpp。联调用过 Qwen2.5-Coder-1.5B-Instruct 的 Q4_K_M GGUF 文件。模型权重和服务端需单独安装。将模型路径换成本机实际路径，在一个终端启动服务。
+
+```bash
+llama-server -m /path/to/model.gguf --alias qwen-local --host 127.0.0.1 --port 18089 -c 4096 -t 4 -np 1
+```
+
+在另一个已激活虚拟环境的终端运行以下命令。本地服务仅监听回环地址，示例使用 SDK 所需的占位密钥。
+
+```bash
+export OPENAI_BASE_URL=http://127.0.0.1:18089/v1
+export OPENAI_API_KEY=local
+export OPENAI_MODEL=qwen-local
+verilog-agent run --seed src/verilog_agent/examples/broken.v
+verilog-agent run
+```
+
+`--seed` 让模型从已有候选开始修复。省略该参数时从规格生成，首轮通过即可结束。真实模型可能生成无效或重复补丁，运行结果以验证轨迹为准。
+
+## 接入自己的任务
+
+```bash
+verilog-agent run --spec spec.txt --top my_module --tb smoke.v --tb regression.v \
+  --max-repairs 3 --timeout 15 --out runs
+```
+
+- 规格中写明模块签名和预期行为。第一个 `--tb` 是原测试，后续每一个是独立回归测试。每个测试台顶层均命名为 `tb`，单独编译，成功时单独打印一行 `TEST_PASS`。
+- 失败时建议用 `$fatal(1, "MISMATCH signal=y cycle=1 input=%h expected=%h actual=%h", x, expected, y);`。其他格式保留日志摘要并做启发式分类。失败信号可能是症状，置信度是规则分数。
+- MVP 支持单文件 RTL，限制预处理指令、初始块和多数系统任务。仅使用可信测试台。示例见 [examples](src/verilog_agent/examples)。仿真结论受测试覆盖范围限制。
+- 每个 EDA 子进程默认限时 15 秒。工具缺失或超时返回 `tool_error`。连续出现相同代码、补丁无法唯一匹配、用尽修复预算时停止，非通过状态返回非零退出码。
+
+## 架构与回放
+
+| 代码 | 责任 |
+| --- | --- |
+| [cli.py](src/verilog_agent/cli.py) | Typer 命令入口和事件回放 |
+| [agent.py](src/verilog_agent/agent.py) | 保存输入快照，管理候选版本，按验证结果触发检索、修复或退出 |
+| [models.py](src/verilog_agent/models.py) 与 [llm.py](src/verilog_agent/llm.py) | Pydantic 规格、诊断和补丁协议，模型调用与响应校验 |
+| [retrieval.py](src/verilog_agent/retrieval.py) | 对五条内存提示进行 BM25Plus 检索，结合功能、端口、类型、时序和验证标记加权。验证标记仅表示示例表达式通过内置用例。无外部知识库或经验写入 |
+| [eda.py](src/verilog_agent/eda.py) | 用 subprocess 执行编译、仿真和综合，解析故障证据 |
+
+每次执行写入独立的 `runs/<id>/`。查看 `events.jsonl` 中的原始查询、候选分数、权重和补丁，查看 `round-N/` 中的 RTL、工具日志和差异。最终状态保存在 `report.json`，只有全部检查通过才生成 `verified.v`。使用 `verilog-agent replay runs/<id>` 回放指定记录，省略路径时读取最近完成的任务。回放只读取本地事件。

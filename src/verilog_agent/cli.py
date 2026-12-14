@@ -1,0 +1,111 @@
+import json
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from .agent import EXAMPLES, Demo, run
+from .llm import LanguageModel
+
+app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
+
+
+def display(record):
+    event = record["event"]
+    if event == "retrieve":
+        order = " > ".join(f"{r['name']}({r['score']})" for r in record["ranked"][:3])
+        details = f"{order} weights={record['weights']}"
+    elif event == "tool":
+        details = f"{record['stage']} {record['status']}  {record['elapsed_ms']}ms"
+    elif event == "patch":
+        details = f"{record['old']!r} -> {record['new']!r}"
+    elif event == "diagnosis":
+        details = f"{record['kind']}  {record['message']}"
+    elif event == "finish":
+        details = f"{record['status']}  {record['reason']}  {record['directory']}"
+    else:
+        details = " ".join(f"{k}={v}" for k, v in record.items() if k not in ("round", "event"))
+    typer.echo(f"[{record['round']}] {event:16} {details}")
+
+
+def launch(model, spec, top, tests, out, max_repairs, timeout, diagnostic_only, seed=None):
+    result = run(
+        model,
+        spec.read_text(),
+        top,
+        tests,
+        out,
+        max_repairs=max_repairs,
+        timeout=timeout,
+        dynamic=not diagnostic_only,
+        seed=seed,
+        display=display,
+    )
+    if result["status"] != "passed":
+        raise typer.Exit(1)
+
+
+@app.command()
+def demo(
+    out: Path = Path("runs"),
+    max_repairs: int = typer.Option(3, min=0),
+    timeout: float = typer.Option(15.0, min=0.01),
+    diagnostic_only: bool = False,
+):
+    """Reproduce a sign-extension bug with a deterministic model and real EDA."""
+    launch(
+        Demo(),
+        EXAMPLES / "spec.txt",
+        "extend8",
+        [EXAMPLES / "smoke.v", EXAMPLES / "regression.v"],
+        out,
+        max_repairs,
+        timeout,
+        diagnostic_only,
+    )
+
+
+@app.command("run")
+def live(
+    spec: Annotated[Path, typer.Option(exists=True, dir_okay=False)] = EXAMPLES / "spec.txt",
+    top: str = "extend8",
+    tb: Annotated[list[Path] | None, typer.Option(exists=True, dir_okay=False)] = None,
+    seed: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
+    out: Path = Path("runs"),
+    max_repairs: int = typer.Option(3, min=0),
+    timeout: float = typer.Option(15.0, min=0.01),
+    diagnostic_only: bool = False,
+):
+    """Run a live LLM. Repeat --tb for regression suites. --seed starts with existing RTL."""
+    if not tb and (spec != EXAMPLES / "spec.txt" or top != "extend8"):
+        raise typer.BadParameter("provide --tb for a custom task")
+    try:
+        model = LanguageModel()
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(f"LLM: {model.model}")
+    tests = tb or [EXAMPLES / "smoke.v", EXAMPLES / "regression.v"]
+    launch(
+        model,
+        spec,
+        top,
+        tests,
+        out,
+        max_repairs,
+        timeout,
+        diagnostic_only,
+        seed.read_text() if seed else None,
+    )
+
+
+@app.command()
+def replay(directory: Annotated[Path, typer.Argument()] = Path("runs")):
+    """Read a single run directory or the latest completed run under a root."""
+    path = directory / "events.jsonl"
+    if not path.exists():
+        reports = list(directory.glob("*/report.json"))
+        if not reports:
+            raise typer.BadParameter(f"no runs found in {directory}")
+        path = max(reports, key=lambda p: p.stat().st_mtime_ns).with_name("events.jsonl")
+    for line in path.read_text().splitlines():
+        display(json.loads(line))

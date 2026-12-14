@@ -1,0 +1,6 @@
+*
+!pyproject.toml
+!src
+!src/verilog_agent
+!src/verilog_agent/**
+**/__pycache__
