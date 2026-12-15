@@ -5,7 +5,8 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-from .eda import ToolError, verify
+from .eda import ToolError, check_interface, verify
+from .generation import audit_code, workflow
 from .models import Diagnostic, Patch, Spec
 from .retrieval import rank
 from .semantic_ir import Clarification
@@ -121,9 +122,25 @@ def run(
         spec = model.parse(task, emit)
         if spec.ir:
             save(directory / "semantic_ir.json", {"schema_version": "1.0", **spec.ir.model_dump()})
-        emit("spec", **spec.model_dump(exclude={"ir","requirements"}))
+        emit("spec", **spec.model_dump(exclude={"ir", "requirements"}))
         hints = retrieve()
-        source = seed if seed is not None else model.generate(task, spec, hints)
+        state = None
+        if seed is not None:
+            source = seed
+        elif hasattr(model, "ask"):
+            state = workflow(model, emit).invoke(
+                {"task": task, "top": top, "spec": spec, "hints": hints}
+            )
+            save(directory / "design_plan.json", state["plan"].model_dump())
+            save(directory / "code_review.json", state["review"].model_dump())
+            files = state["files"]
+            generated = directory / "generated"
+            generated.mkdir()
+            for name, rtl in files.items():
+                (generated / f"{name}.v").write_text(rtl)
+            source = "\n".join(files.values())
+        else:
+            source = model.generate(task, spec, hints)
         seen = set()
         while True:
             folder = stage_source(source)
@@ -135,7 +152,20 @@ def run(
                 r"`|\$(?!(signed|unsigned|clog2|bits)\b)|\b(?:initial|final|bind|force)\b", source
             ):
                 return finish("failed", "unsupported_rtl")
-            error = verify(folder, top, benches, timeout, emit)
+            error = check_interface(folder, top, spec.ir, timeout, emit) if spec.ir else None
+            if not error:
+                error = verify(folder, top, benches, timeout, emit)
+            if not error and state:
+                report = (
+                    state["review"]
+                    if current == 0
+                    else audit_code(model, state["context"], {"candidate": source}, emit)
+                )
+                save(folder / "code_review.json", report.model_dump())
+                if report.errors:
+                    error = Diagnostic(
+                        stage="code_review", kind="logic", message=" ".join(report.errors)
+                    )
             if not error:
                 (directory / "verified.v").write_text(source)
                 return finish("passed", "all_checks_passed")

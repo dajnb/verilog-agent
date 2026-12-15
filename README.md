@@ -74,6 +74,26 @@ verilog-agent run
 
 `--seed` 让模型从已有候选开始修复。省略该参数时从规格生成，首轮通过即可结束。真实模型可能生成无效或重复补丁，运行结果以验证轨迹为准。
 
+## 第一阶段代码生成
+
+配置模型后，使用以下命令运行饱和累加器示例。测试台检查异步复位、使能保持、恰好到达 255 和溢出饱和。
+
+```bash
+examples=src/verilog_agent/examples
+verilog-agent run --top sat_acc8 --spec "$examples/sat_acc8.txt" --tb "$examples/sat_acc8_tb.v"
+verilog-agent replay
+```
+
+不带 `--seed` 的模型运行由 [generation.py](src/verilog_agent/generation.py) 中的 LangGraph 工作流生成首版 RTL。路由按以下顺序匹配。
+
+- `hierarchical` 用于双时钟、多时钟、UART、SPI、FIFO 或明确要求子模块的任务。规划 2 至 8 个模块，检查依赖、环和顶层可达性，先生成子模块，再将其接口传给父模块。多时钟任务仍受上游 V1 接口校验限制。
+- `planned` 用于其余时序任务、至少 10 条原子需求或超过 6 个端口的设计。先规划单模块的数据通路和控制时序。
+- `direct` 用于其余任务，省去一次模型规划调用。
+
+构造上下文时保留原文、接口、需求摘要、澄清决策和计划，再填入去重的检索提示。基础上下文预算为 24,000 个 UTF-8 字节，必需内容超限会停止。这个预算不包括提示词和依赖接口。
+
+在 `runs/<id>/` 查看首版计划 `design_plan.json`、各模块 `generated/*.v` 和首版模型审查 `code_review.json`。Yosys 核对已知端口属性，随后执行仿真和综合。工具错误优先处理，工具通过后仍存在的模型审查错误会触发局部修复，警告不阻塞。最终以通过检查的 `verified.v` 为准。
+
 ## 查看 Semantic IR
 
 直接从文本提取 V3 需求，免测试台。命令输出问题、默认值及 JSON 路径。
@@ -109,7 +129,7 @@ verilog-agent run --spec spec.txt --top my_module --tb smoke.v --tb regression.v
 
 - 规格中写明模块签名和预期行为。第一个 `--tb` 是原测试，后续每一个是独立回归测试。每个测试台顶层均命名为 `tb`，单独编译，成功时单独打印一行 `TEST_PASS`。
 - 失败时建议用 `$fatal(1, "MISMATCH signal=y cycle=1 input=%h expected=%h actual=%h", x, expected, y);`。其他格式保留日志摘要并做启发式分类。失败信号可能是症状，置信度是规则分数。
-- MVP 支持单文件 RTL，限制预处理指令、初始块和多数系统任务。仅使用可信测试台。示例见 [examples](src/verilog_agent/examples)。仿真结论受测试覆盖范围限制。
+- MVP 将多个模块合并成单文件 RTL，限制预处理指令、初始块和多数系统任务。仅使用可信测试台。示例见 [examples](src/verilog_agent/examples)。仿真结论受测试覆盖范围限制。
 - 每个 EDA 子进程默认限时 15 秒。工具缺失或超时返回 `tool_error`。连续出现相同代码、补丁无法唯一匹配、用尽修复预算时停止，非通过状态返回非零退出码。
 
 ## 架构与回放

@@ -5,6 +5,7 @@ from dotenv import dotenv_values
 from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
 
+from .generation import DesignPlan, Generated
 from .models import Candidate, Patch, Spec
 from .semantic_ir import Corrections, SemanticIR, extract
 from .semantic_ir.plan import Inventory, Projection, plan, resolve
@@ -43,7 +44,8 @@ class LanguageModel:
                 and self.model.startswith("qwen3")
                 else None,
                 max_tokens=4096
-                if schema in (SemanticIR, Corrections, Inventory, Projection, Review)
+                if schema
+                in (SemanticIR, Corrections, Inventory, Projection, Review, Generated, DesignPlan)
                 else 1200,
                 messages=[
                     {"role": "system", "content": instruction},

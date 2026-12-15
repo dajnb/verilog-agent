@@ -1,0 +1,2 @@
+设计 8 位无符号饱和累加器 sat_acc8。clk 上升沿触发，rst_n 异步低有效复位时 sum 清零。en 为高时将 8 位无符号输入 din 累加到 sum，超过 255 时保持在 255。en 为低时 sum 保持。用自检测试台检查饱和边界。
+module sat_acc8(input wire clk, input wire rst_n, input wire en, input wire [7:0] din, output reg [7:0] sum);

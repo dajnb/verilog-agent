@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import signal
@@ -114,3 +115,39 @@ def verify(folder: Path, top: str, benches: list[str], timeout: float, emit) -> 
     script = f"read_verilog -sv dut.v; synth -top {top}; check -assert; stat"
     failure = execute(["yosys", "-p", script], folder, "synthesis", timeout, emit)
     return diagnose("synthesis", failure) if failure else None
+
+
+def check_interface(folder, top, ir, timeout, emit):
+    """Compare elaborated port declarations with explicit IR facts before simulation."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", top):
+        raise ValueError("invalid top module")
+    script = (
+        f"read_verilog -sv dut.v; hierarchy -check -top {top}; proc; "
+        "check -assert; write_json netlist.json"
+    )
+    failure = execute(["yosys", "-q", "-p", script], folder, "static", timeout, emit)
+    if failure:
+        return diagnose("static", failure)
+    modules = json.loads((folder / "netlist.json").read_text())["modules"]
+    ports = modules[top]["ports"]
+    errors = []
+    for port in ir.ports:
+        name = port.name.value
+        if not name:
+            continue
+        if name not in ports:
+            errors.append(f"missing port {name}")
+            continue
+        actual = ports[name]
+        attributes = {
+            "direction": actual["direction"],
+            "width": len(actual["bits"]),
+            "signedness": "signed" if actual.get("signed") else "unsigned",
+        }
+        for key, value in attributes.items():
+            expected = getattr(port, key).value
+            if expected is not None and value != expected:
+                errors.append(f"{name}.{key}: expected {expected}, got {value}")
+    if errors:
+        return Diagnostic(stage="static", kind="interface", message="; ".join(errors))
+    return None
