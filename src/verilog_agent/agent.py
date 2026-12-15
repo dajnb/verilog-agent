@@ -8,12 +8,13 @@ from uuid import uuid4
 from .eda import ToolError, verify
 from .models import Diagnostic, Patch, Spec
 from .retrieval import rank
+from .semantic_ir import Clarification
 
 EXAMPLES = Path(__file__).parent / "examples"
 
 
 class Model(Protocol):
-    def parse(self, task: str) -> Spec: ...
+    def parse(self, task: str, emit) -> Spec: ...
     def generate(self, task: str, spec: Spec, hints: list[str]) -> str: ...
     def repair(
         self, task: str, spec: Spec, hints: list[str], source: str, diagnostic: Diagnostic
@@ -23,7 +24,7 @@ class Model(Protocol):
 class Demo:
     """Deterministic stand-in for the model, restricted to the packaged example."""
 
-    def parse(self, task):
+    def parse(self, task, emit=None):
         return Spec(
             function="8 to 16 bit extension",
             ports="input x output y",
@@ -114,8 +115,10 @@ def run(
             filename = f"tb{index}.v"
             (directory / filename).write_bytes(test.read_bytes())
             benches.append(filename)
-        spec = model.parse(task)
-        emit("spec", **spec.model_dump())
+        spec = model.parse(task, emit)
+        if spec.ir:
+            save(directory / "semantic_ir.json", {"schema_version": "1.0", **spec.ir.model_dump()})
+        emit("spec", **spec.model_dump(exclude={"ir"}))
         hints = retrieve()
         source = seed if seed is not None else model.generate(task, spec, hints)
         seen = set()
@@ -152,6 +155,8 @@ def run(
             (folder / "patch.diff").write_text("".join(diff))
             current += 1
             source = revised
+    except Clarification as exc:
+        return finish("need_clarification", str(exc))
     except ToolError as exc:
         return finish("tool_error", str(exc))
     except (ValueError, OSError, RuntimeError) as exc:

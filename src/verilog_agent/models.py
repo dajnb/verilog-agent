@@ -1,10 +1,8 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
-
-class Record(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+from .semantic_ir.schema import Record, SemanticIR
 
 
 class Spec(Record):
@@ -14,6 +12,19 @@ class Spec(Record):
     signedness: Literal["signed", "unsigned", "unknown", "ambiguous"]
     timing: str
     boundaries: str
+    ir: SemanticIR | None = None
+
+    @classmethod
+    def from_ir(cls, ir: SemanticIR):
+        return cls(
+            function=ir.function.value or ir.function.status,
+            ports=" ".join(p.name.value or p.name.status for p in ir.ports),
+            widths=" ".join(str(p.width.value or p.width.status) for p in ir.ports),
+            signedness=ir.arithmetic.value or ir.arithmetic.status,
+            timing=ir.timing.kind.value or ir.timing.kind.status,
+            boundaries=ir.boundaries.value or ir.boundaries.status,
+            ir=ir,
+        )
 
 
 class Candidate(Record):

@@ -6,6 +6,7 @@ from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
 
 from .models import Candidate, Patch, Spec
+from .semantic_ir import Corrections, SemanticIR, extract
 
 
 class LanguageModel:
@@ -34,7 +35,10 @@ class LanguageModel:
             answer = self.client.chat.completions.create(
                 model=self.model,
                 temperature=0,
-                max_tokens=1200,
+                extra_body={"enable_thinking": False}
+                if self.client.base_url.host.endswith(".aliyuncs.com") and self.model.startswith("qwen3")
+                else None,
+                max_tokens=4096 if schema in (SemanticIR, Corrections) else 1200,
                 messages=[
                     {"role": "system", "content": instruction},
                     {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
@@ -43,20 +47,16 @@ class LanguageModel:
             )
             return schema.model_validate_json(answer.choices[0].message.content or "")
         except (OpenAIError, ValidationError, IndexError) as exc:
+            if isinstance(exc, ValidationError) and schema in (SemanticIR, Corrections):
+                raise
             # Provider errors can include credentials or request fragments.
             code = getattr(exc, "status_code", None)
             raise RuntimeError(
                 f"LLM {schema.__name__}: {type(exc).__name__} {code or ''}"
             ) from None
 
-    def parse(self, task):
-        return self.ask(
-            Spec,
-            "Extract the RTL specification. Use unknown or ambiguous for missing "
-            "or conflicting fields. Timing is combinational or sequential if known. "
-            "Signedness refers to the intended arithmetic.",
-            task=task,
-        )
+    def parse(self, task, emit=lambda *args, **kwargs: None):
+        return Spec.from_ir(extract(task, self.ask, emit))
 
     def generate(self, task, spec, hints):
         result = self.ask(
