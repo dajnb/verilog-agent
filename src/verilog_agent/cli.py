@@ -28,7 +28,7 @@ def display(record):
     typer.echo(f"[{record['round']}] {event:16} {details}")
 
 
-def launch(model, spec, top, tests, out, max_repairs, timeout, diagnostic_only, seed=None):
+def launch(model, spec, top, tests, out, max_repairs, timeout, diagnostic_only, seed=None, auto_tb=False):
     result = run(
         model,
         spec.read_text(),
@@ -39,6 +39,7 @@ def launch(model, spec, top, tests, out, max_repairs, timeout, diagnostic_only, 
         timeout=timeout,
         dynamic=not diagnostic_only,
         seed=seed,
+        auto_tb=auto_tb,
         display=display,
     )
     if result["status"] != "passed":
@@ -70,6 +71,7 @@ def live(
     spec: Annotated[Path, typer.Option(exists=True, dir_okay=False)] = EXAMPLES / "spec.txt",
     top: str = "extend8",
     requirements: Path | None = None,
+    auto_tb: bool = typer.Option(False, "--auto-tb", help="Plan and generate self-checking tests."),
     tb: Annotated[list[Path] | None, typer.Option(exists=True, dir_okay=False)] = None,
     seed: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
     out: Path = Path("runs"),
@@ -78,14 +80,14 @@ def live(
     diagnostic_only: bool = False,
 ):
     """Run a live LLM. Repeat --tb for regression suites. --seed starts with existing RTL."""
-    if not tb and (spec != EXAMPLES / "spec.txt" or top != "extend8"):
-        raise typer.BadParameter("provide --tb for a custom task")
+    if not auto_tb and not tb and (spec != EXAMPLES / "spec.txt" or top != "extend8"):
+        raise typer.BadParameter("provide --tb or --auto-tb for a custom task")
     try:
         model = LanguageModel(json.loads(requirements.read_text()) if requirements else None)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(f"LLM: {model.model}")
-    tests = tb or [EXAMPLES / "smoke.v", EXAMPLES / "regression.v"]
+    tests = tb or ([] if auto_tb else [EXAMPLES / "smoke.v", EXAMPLES / "regression.v"])
     launch(
         model,
         spec,
@@ -96,6 +98,7 @@ def live(
         timeout,
         diagnostic_only,
         seed.read_text() if seed else None,
+        auto_tb,
     )
 
 

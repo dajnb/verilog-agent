@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
+from . import verification
 from .eda import ToolError, check_interface, verify
 from .generation import audit_code, workflow
 from .models import Diagnostic, Patch, Spec
@@ -61,6 +62,7 @@ def run(
     dynamic=True,
     seed: str | None = None,
     display=print,
+    auto_tb=False,
 ):
     directory = root / uuid4().hex[:12]
     directory.mkdir(parents=True)
@@ -115,7 +117,7 @@ def run(
         seeded=seed is not None,
     )
     try:
-        if not tests:
+        if not tests and not auto_tb:
             raise ValueError("a self-checking testbench is required")
         (directory / "spec.txt").write_text(task)
         benches = []
@@ -127,6 +129,14 @@ def run(
         if spec.ir:
             save(directory / "semantic_ir.json", {"schema_version": "1.0", **spec.ir.model_dump()})
         emit("spec", **spec.model_dump(exclude={"ir", "requirements"}))
+        if auto_tb:
+            plan, vectors, bench = verification.prepare(model, task, spec, top, emit)
+            save(directory / "verification_plan.json", plan.model_dump())
+            save(directory / "vectors.json", vectors.model_dump())
+            (directory / "auto_tb.v").write_text(bench)
+            benches.append("auto_tb.v")
+            stage = "smoke" if not tests else f"regression{len(tests)}"
+            emit("testbench", vectors=len(vectors.rows), file="auto_tb.v", stage=stage)
         hints = retrieve()
         state = None
         if seed is not None:
@@ -170,6 +180,17 @@ def run(
                     error = Diagnostic(
                         stage="code_review", kind="logic", message=" ".join(report.errors)
                     )
+            if not error and auto_tb:
+                cases = verification.simulation_coverage(
+                    plan, vectors, (folder / f"{stage}.log").read_text()
+                )
+                netlist = json.loads((folder / "netlist.json").read_text())
+                evidence = verification.coverage(model, task, spec, source, cases, netlist, top)
+                save(folder / "coverage.json", evidence)
+                save(directory / "coverage.json", evidence)
+                emit("coverage", total=evidence["total"], missing=evidence["missing"])
+                if evidence["missing"]:
+                    return finish("failed", "coverage_gap")
             if not error:
                 (directory / "verified.v").write_text(source)
                 return finish("passed", "all_checks_passed")

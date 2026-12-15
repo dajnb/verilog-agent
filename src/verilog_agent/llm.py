@@ -10,6 +10,7 @@ from .models import Candidate, Patch, Spec
 from .semantic_ir import Corrections, SemanticIR, extract
 from .semantic_ir.plan import Inventory, Projection, plan, resolve
 from .semantic_ir.review import Review
+from .verification import Trace, Vectors, VerificationPlan
 
 
 class LanguageModel:
@@ -45,7 +46,18 @@ class LanguageModel:
                 else None,
                 max_tokens=4096
                 if schema
-                in (SemanticIR, Corrections, Inventory, Projection, Review, Generated, DesignPlan)
+                in (
+                    SemanticIR,
+                    Corrections,
+                    Inventory,
+                    Projection,
+                    Review,
+                    Generated,
+                    DesignPlan,
+                    Trace,
+                    Vectors,
+                    VerificationPlan,
+                )
                 else 1200,
                 messages=[
                     {"role": "system", "content": instruction},

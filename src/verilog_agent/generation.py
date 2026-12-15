@@ -107,6 +107,8 @@ def audit_code(model, context_data, files, emit):
         CodeReview,
         "Audit RTL against original requirements and interface. Check reset, widths, priority, "
         "boundary behavior and dependencies. List concrete functional errors only. "
+        "In an edge-triggered always block a register with no assignment on a path holds "
+        "its value. This is legal, does not infer a latch and needs no explicit self-assignment. "
         "Style suggestions are warnings. Empty arrays if clean.",
         requirements=data,
         rtl=files,
