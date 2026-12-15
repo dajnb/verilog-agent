@@ -1,6 +1,7 @@
 import json
 import os
 
+from dotenv import dotenv_values
 from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
 
@@ -11,10 +12,21 @@ class LanguageModel:
     """OpenAI-compatible chat endpoint with JSON schema-constrained responses."""
 
     def __init__(self):
-        self.model = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
-        if not os.getenv("OPENAI_API_KEY"):
-            raise ValueError("Set OPENAI_API_KEY before using run")
-        self.client = OpenAI(timeout=120, max_retries=1)
+        config = {**dotenv_values(".env", interpolate=False), **os.environ}
+        key = config.get("LLM_API_KEY")
+        if key:
+            url = config.get("LLM_BASE_URL")
+            self.model = config.get("LLM_MODEL_ID") or "qwen3.7-plus"
+            if not url:
+                raise ValueError("Set LLM_BASE_URL with LLM_API_KEY")
+        else:
+            key = config.get("OPENAI_API_KEY")
+            if not key:
+                raise ValueError("Set LLM_API_KEY or OPENAI_API_KEY before using run")
+            url = config.get("OPENAI_BASE_URL")
+            self.model = config.get("OPENAI_MODEL", "gpt-4.1-mini")
+        timeout = float(config.get("LLM_TIMEOUT", "60"))
+        self.client = OpenAI(api_key=key, base_url=url, timeout=timeout, max_retries=1)
 
     def ask(self, schema, instruction, **inputs):
         request = {"name": schema.__name__, "strict": True, "schema": schema.model_json_schema()}

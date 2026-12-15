@@ -39,13 +39,18 @@ docker run --rm --network none verilog-agent demo
 
 `verilog-agent demo --max-repairs 0` 可演示修复预算耗尽，预期非零退出。`--diagnostic-only` 保留首轮检索，关闭修复阶段的重新检索。模型替身的结果仅用于检查流程，测量检索收益时应使用真实模型和独立任务集。
 
-## 使用真实 LLM
+## 使用阿里云 qwen3.7-plus
 
-`run` 通过 OpenAI Python SDK 调用支持 Chat Completions 和严格 JSON Schema 的模型。模型抽取规格、生成 RTL、提出补丁，Python 控制工具和验收。设置环境变量后执行以下命令。
+`run` 默认使用 `qwen3.7-plus`，通过 OpenAI 兼容接口调用阿里云模型。请在运行目录创建 `.env`，填入自己的密钥和工作空间地址。模型名和超时可省略。同名环境变量优先。
+
+```dotenv
+LLM_API_KEY=your-api-key
+LLM_BASE_URL=https://<workspace-id>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+LLM_MODEL_ID=qwen3.7-plus
+LLM_TIMEOUT=60
+```
 
 ```bash
-# 使用已配置 OPENAI_API_KEY 的 OpenAI 服务
-export OPENAI_MODEL=gpt-4.1-mini
 verilog-agent run
 verilog-agent run --seed src/verilog_agent/examples/broken.v
 verilog-agent replay
@@ -60,9 +65,9 @@ llama-server -m /path/to/model.gguf --alias qwen-local --host 127.0.0.1 --port 1
 在另一个已激活虚拟环境的终端运行以下命令。本地服务仅监听回环地址，示例使用 SDK 所需的占位密钥。
 
 ```bash
-export OPENAI_BASE_URL=http://127.0.0.1:18089/v1
-export OPENAI_API_KEY=local
-export OPENAI_MODEL=qwen-local
+export LLM_BASE_URL=http://127.0.0.1:18089/v1
+export LLM_API_KEY=local
+export LLM_MODEL_ID=qwen-local
 verilog-agent run --seed src/verilog_agent/examples/broken.v
 verilog-agent run
 ```
