@@ -84,11 +84,18 @@ verilog-agent run --top sat_acc8 --spec "$examples/sat_acc8.txt" --tb "$examples
 verilog-agent replay
 ```
 
-不带 `--seed` 的模型运行由 [generation.py](src/verilog_agent/generation.py) 中的 LangGraph 工作流生成首版 RTL。路由按以下顺序匹配。
+不带 `--seed` 的模型运行由 [generation.py](src/verilog_agent/generation.py) 中的 LangGraph 工作流生成首版 RTL。[混合路由](src/verilog_agent/routing.py) 读取原文、Semantic IR 和澄清决策，按 10 个维度计分。原子需求 10 至 19 条计 1 分，20 条及以上计 2 分。端口超过 6 个、时序逻辑、参数化各 1 分。状态机、存储、多级运算、通信协议各 2 分。模块依赖 3 分，跨时钟域 4 分。
 
-- `hierarchical` 用于双时钟、多时钟、UART、SPI、FIFO 或明确要求子模块的任务。规划 2 至 8 个模块，检查依赖、环和顶层可达性，先生成子模块，再将其接口传给父模块。多时钟任务仍受上游 V1 接口校验限制。
-- `planned` 用于其余时序任务、至少 10 条原子需求或超过 6 个端口的设计。先规划单模块的数据通路和控制时序。
-- `direct` 用于其余任务，省去一次模型规划调用。
+| 得分 | 复杂度 | 默认策略 |
+|---|---|---|
+| 0–1 | simple | `direct` 直接生成 |
+| 2–4 | medium | `planned` 先规划一个模块 |
+| 5–8 | complex | `adaptive` 由规划器选择单模块或拆分，查看 `design_plan` 事件的实际模式 |
+| ≥9 | advanced | `hierarchical` 按依赖顺序生成 2 至 8 个模块 |
+
+初分为 1、2、4、5、8、9，缺少时序或端口信息，或检测到特征冲突时，额外调用一次模型复核特征。修正项必须引用需求原文。Python 重新计分，模型调用失败、重复更正或引文无效时整批回退。分数为启发式估计。跨时钟域按 advanced 处理，明确要求子模块至少按 complex 分层生成。显式单模块限制优先。多时钟任务仍受上游 V1 接口校验限制。
+
+在 `runs/<id>/routing.json` 查看特征、分项得分、初分、复核触发条件、修正引文、回退原因和最终路由。该文件在规划前写入。离线 `demo` 和带 `--seed` 的修复跳过生成路由。
 
 构造上下文时保留原文、接口、需求摘要、澄清决策和计划，再填入去重的检索提示。基础上下文预算为 24,000 个 UTF-8 字节，必需内容超限会停止。这个预算不包括提示词和依赖接口。
 

@@ -67,6 +67,10 @@ def run(
     current = 0
 
     def emit(event: str, **fields):
+        if event == "route":
+            save(directory / "routing.json", fields)
+            fields = {key: fields[key] for key in ("complexity", "score", "mode", "review_status")}
+            fields["file"] = "routing.json"
         if event == "requirements":
             save(directory / "requirements.json", fields.pop("document"))
             fields["file"] = "requirements.json"

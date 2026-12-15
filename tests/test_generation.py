@@ -1,3 +1,4 @@
+import json
 from graphlib import CycleError
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from verilog_agent.generation import (
     route,
     workflow,
 )
+from verilog_agent.routing import RouteReview
 
 
 def block(name, deps=()):
@@ -32,6 +34,8 @@ def design(*blocks):
 
 class Fake(Demo):
     def ask(self, schema, prompt, **inputs):
+        if schema is RouteReview:
+            return RouteReview(judgments=())
         if schema is DesignPlan:
             if "submodule" in inputs["task"]:
                 return design(block("extend8", ("pad",)), block("pad"))
@@ -56,7 +60,9 @@ class Fake(Demo):
     "task,timing,mode",
     [
         ("extend", "combinational", "direct"),
-        ("register", "sequential", "planned"),
+        ("register", "sequential", "direct"),
+        ("parameterized register", "sequential", "planned"),
+        ("FSM FIFO", "sequential", "planned"),
         ("use submodule", "combinational", "hierarchical"),
     ],
 )
@@ -66,6 +72,8 @@ def test_routes(task, timing, mode):
         {"task": task, "spec": spec, "top": "extend8", "hints": ["a", "a"]}
     )
     assert result["mode"] == mode
+    if task == "FSM FIFO":
+        assert result["routing"].mode == "adaptive"
     assert result["context"]["hints"] == ["a"]
     with pytest.raises(ValueError, match="budget"):
         context(result, budget=1)
@@ -81,6 +89,9 @@ def test_hierarchy_eda(tmp_path):
     )
     root = Path(report["directory"])
     assert report["status"] == "passed"
+    decision = json.loads((root / "routing.json").read_text())
+    assert decision["overrides"] == ["explicit_modules"]
+    assert decision["mode"] == "hierarchical"
     assert (root / "generated/pad.v").exists()
     assert (root / "code_review.json").exists()
 
@@ -130,4 +141,24 @@ def test_many_facts_do_not_force_submodules():
         Demo().parse("accumulate").model_copy(update={"requirements": {"requirements": [{}] * 25}})
     )
     assert route("饱和累加器", spec) == "medium"
-    assert route("同步FIFO设计", spec) == "complex"
+    assert route("同步FIFO设计", spec) == "medium"
+
+
+def test_review_changes_graph_path():
+    from verilog_agent.routing import Judgment
+
+    class Controller(Fake):
+        def ask(self, schema, prompt, **inputs):
+            if schema is RouteReview:
+                return RouteReview(
+                    judgments=(Judgment(feature="fsm", present=True, evidence="状态转移"),)
+                )
+            return super().ask(schema, prompt, **inputs)
+
+    spec = Demo().parse("").model_copy(update={"timing": "sequential"})
+    result = workflow(Controller(), lambda *args, **kw: None).invoke(
+        {"task": "控制器状态转移", "spec": spec, "top": "extend8", "hints": []}
+    )
+    assert result["routing"].initial_score == 1
+    assert result["mode"] == "planned"
+    assert result["plan"].datapath == "x to y"

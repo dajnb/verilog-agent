@@ -9,6 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import Field
 
 from .models import Spec
+from .routing import Decision, decide
 from .semantic_ir.schema import Record
 
 
@@ -45,6 +46,7 @@ class AgentState(TypedDict, total=False):
     spec: Spec
     hints: list[str]
     mode: str
+    routing: Decision
     plan: DesignPlan
     context: dict
     files: dict[str, str]
@@ -52,16 +54,7 @@ class AgentState(TypedDict, total=False):
 
 
 def route(task, spec):
-    count = len((spec.requirements or {}).get("requirements", []))
-    if re.search(r"多时钟|双时钟|multi.clock|dual.clock", task, re.IGNORECASE):
-        return "advanced"
-    if re.search(
-        r"(?<![A-Za-z])(UART|SPI|FIFO)(?![A-Za-z])|多模块|子模块|submodule", task, re.IGNORECASE
-    ):
-        return "complex"
-    if spec.timing == "sequential" or count >= 10 or len(spec.ports.split()) > 6:
-        return "medium"
-    return "simple"
+    return decide(task, spec).complexity
 
 
 def ordered(plan, top, hierarchical):
@@ -124,10 +117,9 @@ def audit_code(model, context_data, files, emit):
 
 def workflow(model, emit):
     def router(state):
-        level = route(state["task"], state["spec"])
-        mode = {"simple": "direct", "medium": "planned"}.get(level, "hierarchical")
-        emit("route", complexity=level, mode=mode)
-        return {"mode": mode}
+        decision = decide(state["task"], state["spec"], model.ask)
+        emit("route", **decision.model_dump(mode="json"))
+        return {"mode": decision.mode, "routing": decision}
 
     def direct(state):
         block = Block(
@@ -148,25 +140,29 @@ def workflow(model, emit):
 
     def planner(state):
         top = state["top"]
-        hierarchical = state["mode"] == "hierarchical"
+        mode = state["mode"]
+        instructions = {
+            "hierarchical": "Split into 2-8 connected modules with top integrating children.",
+            "planned": "Plan exactly one block using the supplied top name.",
+            "adaptive": "Prefer one block for a cohesive design. Split into 2-8 connected "
+            "modules only for distinct responsibilities, with top integrating children.",
+        }
         plan = model.ask(
             DesignPlan,
             "Plan synthesizable RTL. Specify exact module port declarations, widths, internal "
             "signals, control states, timing and checks. Dependencies list only directly instantiated "
             "module names. "
-            + (
-                "Split into 2-8 connected modules with top integrating children."
-                if hierarchical
-                else "Plan exactly one block named top using the supplied top name."
-            ),
+            + instructions[mode],
             task=state["task"],
             top=top,
             interface=state["spec"].ir.model_dump() if state["spec"].ir else None,
             decisions=(state["spec"].requirements or {}).get("decisions", {}),
         )
-        blocks = ordered(plan, top, hierarchical)
-        emit("design_plan", order=[b.name for b in blocks])
-        return {"plan": plan.model_copy(update={"blocks": tuple(blocks)})}
+        if mode == "adaptive":
+            mode = "hierarchical" if len(plan.blocks) > 1 else "planned"
+        blocks = ordered(plan, top, mode == "hierarchical")
+        emit("design_plan", mode=mode, order=[b.name for b in blocks])
+        return {"mode": mode, "plan": plan.model_copy(update={"blocks": tuple(blocks)})}
 
     def build(state):
         data = context(state)
@@ -235,7 +231,7 @@ def workflow(model, emit):
     graph.add_conditional_edges(
         "route",
         lambda state: state["mode"],
-        {"direct": "direct", "planned": "design", "hierarchical": "design"},
+        {"direct": "direct", "planned": "design", "adaptive": "design", "hierarchical": "design"},
     )
     graph.add_edge("direct", "build")
     graph.add_edge("design", "build")
