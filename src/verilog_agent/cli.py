@@ -69,6 +69,7 @@ def demo(
 def live(
     spec: Annotated[Path, typer.Option(exists=True, dir_okay=False)] = EXAMPLES / "spec.txt",
     top: str = "extend8",
+    requirements: Path | None = None,
     tb: Annotated[list[Path] | None, typer.Option(exists=True, dir_okay=False)] = None,
     seed: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
     out: Path = Path("runs"),
@@ -80,7 +81,7 @@ def live(
     if not tb and (spec != EXAMPLES / "spec.txt" or top != "extend8"):
         raise typer.BadParameter("provide --tb for a custom task")
     try:
-        model = LanguageModel()
+        model = LanguageModel(json.loads(requirements.read_text()) if requirements else None)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(f"LLM: {model.model}")
@@ -109,3 +110,56 @@ def replay(directory: Annotated[Path, typer.Argument()] = Path("runs")):
         path = max(reports, key=lambda p: p.stat().st_mtime_ns).with_name("events.jsonl")
     for line in path.read_text().splitlines():
         display(json.loads(line))
+
+
+@app.command()
+def extract(
+    task: Annotated[str | None, typer.Argument()] = None,
+    resume: Path | None = None,
+    answers: Path | None = None,
+    out: Path = Path("runs"),
+):
+    """Extract a V2 requirements plan, or supply a JSON answer object to a saved plan."""
+    from uuid import uuid4
+
+    from .agent import save
+    from .semantic_ir.plan import plan, resolve
+
+    if bool(task) == bool(resume):
+        raise typer.BadParameter("Provide task text or --resume semantic_ir.json")
+    directory = out / uuid4().hex[:12]
+    directory.mkdir(parents=True)
+
+    def emit(event, **data):
+        record = {"event": event, "round": 0, **data}
+        with (directory / "events.jsonl").open("a") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        if event == "coverage":
+            display(record)
+
+    try:
+        if resume:
+            document = json.loads(resume.read_text())
+        else:
+            document = plan(task, LanguageModel().ask, emit)
+        values = {
+            k: v["value"]
+            for k, v in document.get("decisions", {}).items()
+            if v["source"] == "answer"
+        }
+        if answers:
+            supplied = json.loads(answers.read_text())
+            if not isinstance(supplied, dict):
+                raise ValueError("answers must be a JSON object")
+            values.update(supplied)
+        result = resolve(document, values)
+        for q in result["questions"]:
+            key = q["key"]
+            if key not in values:
+                typer.echo(f"{key}  {q['question']} 默认 {result['decisions'][key]['value']}")
+        path = directory / "semantic_ir.json"
+        save(path, result)
+        emit("resolved", decisions=result["decisions"])
+        typer.echo(str(path))
+    except (ValueError, RuntimeError, OSError, KeyError) as exc:
+        raise typer.BadParameter(str(exc)) from exc

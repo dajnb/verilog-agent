@@ -7,12 +7,14 @@ from pydantic import ValidationError
 
 from .models import Candidate, Patch, Spec
 from .semantic_ir import Corrections, SemanticIR, extract
+from .semantic_ir.plan import Inventory, Projection, plan, resolve
 
 
 class LanguageModel:
     """OpenAI-compatible chat endpoint with JSON schema-constrained responses."""
 
-    def __init__(self):
+    def __init__(self, requirements=None):
+        self.requirements = requirements
         config = {**dotenv_values(".env", interpolate=False), **os.environ}
         key = config.get("LLM_API_KEY")
         if key:
@@ -36,9 +38,12 @@ class LanguageModel:
                 model=self.model,
                 temperature=0,
                 extra_body={"enable_thinking": False}
-                if self.client.base_url.host.endswith(".aliyuncs.com") and self.model.startswith("qwen3")
+                if self.client.base_url.host.endswith(".aliyuncs.com")
+                and self.model.startswith("qwen3")
                 else None,
-                max_tokens=4096 if schema in (SemanticIR, Corrections) else 1200,
+                max_tokens=4096
+                if schema in (SemanticIR, Corrections, Inventory, Projection)
+                else 1200,
                 messages=[
                     {"role": "system", "content": instruction},
                     {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
@@ -56,7 +61,22 @@ class LanguageModel:
             ) from None
 
     def parse(self, task, emit=lambda *args, **kwargs: None):
-        return Spec.from_ir(extract(task, self.ask, emit))
+        if self.requirements is None:
+            requirements = resolve(plan(task, self.ask, emit), {})
+        else:
+            if self.requirements.get("task", "").strip() != task.strip():
+                raise ValueError("任务与需求文件不匹配")
+            answers = {
+                k: v["value"]
+                for k, v in self.requirements["decisions"].items()
+                if v["source"] == "answer"
+            }
+            requirements = resolve(self.requirements, answers)
+        emit("requirements", document=requirements)
+        if requirements["coverage"]["missing"]:
+            raise ValueError("Unmapped requirements, inspect requirements.json")
+        spec = Spec.from_ir(extract(task, self.ask, emit))
+        return spec.model_copy(update={"requirements": requirements})
 
     def generate(self, task, spec, hints):
         result = self.ask(

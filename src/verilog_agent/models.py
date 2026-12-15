@@ -13,6 +13,7 @@ class Spec(Record):
     timing: str
     boundaries: str
     ir: SemanticIR | None = None
+    requirements: dict | None = None
 
     @classmethod
     def from_ir(cls, ir: SemanticIR):

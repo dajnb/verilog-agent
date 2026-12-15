@@ -66,6 +66,9 @@ def run(
     current = 0
 
     def emit(event: str, **fields):
+        if event == "requirements":
+            save(directory / "requirements.json", fields.pop("document"))
+            fields["file"] = "requirements.json"
         record = {"round": current, "event": event, **fields}
         with (directory / "events.jsonl").open("a") as stream:
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -118,7 +121,7 @@ def run(
         spec = model.parse(task, emit)
         if spec.ir:
             save(directory / "semantic_ir.json", {"schema_version": "1.0", **spec.ir.model_dump()})
-        emit("spec", **spec.model_dump(exclude={"ir"}))
+        emit("spec", **spec.model_dump(exclude={"ir","requirements"}))
         hints = retrieve()
         source = seed if seed is not None else model.generate(task, spec, hints)
         seen = set()
