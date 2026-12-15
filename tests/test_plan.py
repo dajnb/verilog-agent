@@ -5,10 +5,13 @@ from typer.testing import CliRunner
 
 from verilog_agent.cli import app
 from verilog_agent.semantic_ir.plan import Inventory, Projection, plan, resolve
+from verilog_agent.semantic_ir.review import Review
 
 
 def fake_plan(task):
     def ask(schema, prompt, **kwargs):
+        if schema is Review:
+            return Review(findings=())
         if schema is Inventory:
             return Inventory(items=())
         return Projection(constraints=(), questions=())
@@ -51,3 +54,81 @@ def test_resume_offline(tmp_path):
     saved = json.loads(next(tmp_path.glob("*/semantic_ir.json")).read_text())
     assert saved["decisions"]["depth"]["value"] == 32
     assert saved["decisions"]["data_width"]["value"] == 64
+
+
+def test_review_recovers_omission_without_planner_context():
+    task = "8 位无符号计数器"
+    calls = []
+
+    def ask(schema, prompt, **inputs):
+        assert inputs["task"] == task
+        calls.append(schema)
+        if schema is Inventory:
+            return Inventory(items=())
+        if schema is Projection:
+            return Projection.model_validate_json(
+                json.dumps(
+                    {
+                        "constraints": [
+                            {
+                                "category": "parameters",
+                                "name": "width",
+                                "value": 8,
+                                "requirement": 1,
+                                "evidence": "8 位",
+                            }
+                        ],
+                        "questions": [],
+                    }
+                )
+            )
+        assert set(inputs) == {"task", "ir"}
+        if "signedness" in inputs["ir"]["parameters"]:
+            return Review(findings=())
+        return Review.model_validate_json(
+            json.dumps(
+                {
+                    "findings": [
+                        {
+                            "action": "add",
+                            "path": "/parameters/signedness",
+                            "value": "unsigned",
+                            "evidence": "无符号",
+                            "reason": "missing signedness",
+                        }
+                    ]
+                }
+            )
+        )
+
+    result = plan(task, ask, lambda *a, **kw: None)
+    assert calls == [Inventory, Projection, Review, Review]
+    assert result["parameters"]["signedness"]["value"] == "unsigned"
+    assert result["coverage"]["mapped"] == 2
+
+
+def test_invalid_reviewer_evidence_is_blocked():
+    def ask(schema, prompt, **inputs):
+        if schema is Inventory:
+            return Inventory(items=())
+        if schema is Projection:
+            return Projection(constraints=(), questions=())
+        return Review.model_validate_json(
+            json.dumps(
+                {
+                    "findings": [
+                        {
+                            "action": "replace",
+                            "path": "/clock_domains/clock_count",
+                            "value": 3,
+                            "evidence": "三时钟",
+                            "reason": "wrong",
+                        }
+                    ]
+                }
+            )
+        )
+
+    result = resolve(plan("双时钟", ask, lambda *a, **kw: None), {})
+    assert result["status"] == "incomplete"
+    assert result["clock_domains"]["clock_count"]["value"] == 2

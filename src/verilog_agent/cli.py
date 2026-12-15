@@ -119,7 +119,7 @@ def extract(
     answers: Path | None = None,
     out: Path = Path("runs"),
 ):
-    """Extract a V2 requirements plan, or supply a JSON answer object to a saved plan."""
+    """Extract a V3 requirements plan, or supply a JSON answer object to a saved plan."""
     from uuid import uuid4
 
     from .agent import save
@@ -134,7 +134,7 @@ def extract(
         record = {"event": event, "round": 0, **data}
         with (directory / "events.jsonl").open("a") as stream:
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-        if event == "coverage":
+        if event in ("coverage", "source_review"):
             display(record)
 
     try:

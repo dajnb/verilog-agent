@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from .review import audit
 from .schema import Record
 
 
@@ -70,6 +71,7 @@ def inventory(task, ask):
 
 
 def plan(task, ask, emit):
+    emit("original_task", task=task)
     items = inventory(task, ask)
     # Canonicalize clauses entirely described by independent evidence checks.
     checks = list(anchors(task))
@@ -123,6 +125,9 @@ def plan(task, ask, emit):
         emit("coverage", attempt=attempt, total=len(items), missing=list(pending))
         if not pending:
             break
+    review = audit(task, mapping, items, ask, emit)
+    pending = {i: item for i, item in items.items() if not item.get("paths")}
+    used = {name for fields in mapping.values() for name in fields}
     if "async_fifo" in used:
         questions.pop("clock_domains", None)
         for key, (question, default) in FIFO.items():
@@ -140,7 +145,8 @@ def plan(task, ask, emit):
     for index, item in items.items():
         item["id"] = index
     return {
-        "schema_version": "2.0",
+        "schema_version": "3.0",
+        "review": review,
         "task": task,
         "requirements": list(items.values()),
         "coverage": {
@@ -203,8 +209,8 @@ FIFO = {
 
 
 def resolve(document, answers):
-    if document.get("schema_version") != "2.0":
-        raise ValueError("需要 V2 需求文件")
+    if document.get("schema_version") not in ("2.0", "3.0"):
+        raise ValueError("需要 V2 或 V3 需求文件")
     questions = {q["key"]: q for q in document["questions"]}
     unknown = answers.keys() - questions.keys()
     if unknown:
@@ -269,7 +275,7 @@ def resolve(document, answers):
         "decisions": choices,
         "unanswered": remaining,
         "status": "incomplete"
-        if document["coverage"]["missing"]
+        if document["coverage"]["missing"] or document.get("review", {}).get("unresolved")
         else "with_defaults"
         if remaining
         else "resolved",

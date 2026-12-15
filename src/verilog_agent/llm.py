@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from .models import Candidate, Patch, Spec
 from .semantic_ir import Corrections, SemanticIR, extract
 from .semantic_ir.plan import Inventory, Projection, plan, resolve
+from .semantic_ir.review import Review
 
 
 class LanguageModel:
@@ -42,7 +43,7 @@ class LanguageModel:
                 and self.model.startswith("qwen3")
                 else None,
                 max_tokens=4096
-                if schema in (SemanticIR, Corrections, Inventory, Projection)
+                if schema in (SemanticIR, Corrections, Inventory, Projection, Review)
                 else 1200,
                 messages=[
                     {"role": "system", "content": instruction},
@@ -73,7 +74,7 @@ class LanguageModel:
             }
             requirements = resolve(self.requirements, answers)
         emit("requirements", document=requirements)
-        if requirements["coverage"]["missing"]:
+        if requirements["status"] == "incomplete":
             raise ValueError("Unmapped requirements, inspect requirements.json")
         spec = Spec.from_ir(extract(task, self.ask, emit))
         return spec.model_copy(update={"requirements": requirements})

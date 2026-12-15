@@ -76,7 +76,7 @@ verilog-agent run
 
 ## 查看 Semantic IR
 
-直接从文本提取 V2 需求，免测试台。命令输出问题、默认值及 JSON 路径。
+直接从文本提取 V3 需求，免测试台。命令输出问题、默认值及 JSON 路径。
 
 ```bash
 verilog-agent extract '设计并验证一个参数化双时钟异步 FIFO，支持反压流控、可编程几乎满/几乎空阈值、溢出/下溢统计和跨时钟域安全同步。'
@@ -84,13 +84,15 @@ verilog-agent extract '设计并验证一个参数化双时钟异步 FIFO，支�
 
 模型先分解原子需求，程序用原文子句和已知硬件术语补漏，再映射至参数、时钟域、功能、CDC 等字段。每项保留引文和目标路径。缺少映射时只重试未覆盖编号，最多两次。`coverage` 统计已识别需求到字段的映射，无法证明全部语义正确。遗漏仍存在时状态为 `incomplete`。
 
+V3 在分解前将完整输入写入 `original_task` 事件。每次映射和补抽都携带原文。独立审查只读取原文与精简字段，最多两轮，差异记录在 `review.rounds` 和 `source_review` 事件。审查可以补充、修正或移除字段。新增和修正必须提供原文引文。冲突或未应用的修改会标记为 `incomplete`，请核对 `review.unresolved` 后补充原文重新执行。最后一轮应用的修改可在日志中检查。旧版文件仍可离线恢复，恢复不会重新调用模型审查。
+
 未回答时直接输出带 `source=default` 的 `decisions`。可将部分答案保存到 answers.json，例如 `{"depth":64,"data_width":16}`，再执行以下命令，用上一步路径替换示例路径。补充答案可以离线执行，结果另存到新目录。
 
 ```bash
 verilog-agent extract --resume runs/<id>/semantic_ir.json --answers answers.json
 ```
 
-异步 FIFO 默认深度为 16，按已用条目数定义阈值。深度变化时未指定的阈值按两端各留约 1/8 容量计算。默认值属于设计假设。使用 `run --requirements runs/<id>/semantic_ir.json` 配合同一原文的 `--spec` 和测试台，可复用 V2 结果；直接运行也会生成 `requirements.json`。后续端口级检查仍使用下面的 V1 规则，V2 可独立输出多时钟需求。
+异步 FIFO 默认深度为 16，按已用条目数定义阈值。深度变化时未指定的阈值按两端各留约 1/8 容量计算。默认值属于设计假设。使用 `run --requirements runs/<id>/semantic_ir.json` 配合同一原文的 `--spec` 和测试台，可复用 V2 或 V3 结果；直接运行也会生成 `requirements.json`。后续端口级检查仍使用下面的 V1 规则，V3 可独立输出多时钟需求。
 
 `run` 在首次检索前用模型抽取模块、端口方向、位宽、声明符号、运算符号、时钟边沿、复位属性、延迟周期及行为边界。通过校验后保存 `runs/<id>/semantic_ir.json`。每项约束包含值、状态和原文证据。明确项为 `explicit`，缺失项为 `unknown`，歧义项为 `ambiguous`。端口声明与运算语义分别记录。
 
