@@ -162,3 +162,12 @@ def test_review_changes_graph_path():
     assert result["routing"].initial_score == 1
     assert result["mode"] == "planned"
     assert result["plan"].datapath == "x to y"
+
+
+def test_candidate_survives_rejected_verification_plan(tmp_path):
+    report = run(Fake(), "extend", "extend8", [], tmp_path, auto_tb=True)
+    root = Path(report["directory"])
+    assert report["status"] == "error" and report["repairs"] == 0
+    assert (root / "generated/extend8.v").exists()
+    assert not (root / "verified.v").exists()
+    assert not (root / "round-0").exists()

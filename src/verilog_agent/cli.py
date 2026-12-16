@@ -202,3 +202,23 @@ def extract(
         typer.echo(str(path))
     except (ValueError, RuntimeError, OSError, KeyError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command()
+def prompt(
+    stage: Annotated[str | None, typer.Argument()] = None,
+    mode: str = "planned",
+    reference: str = "model",
+    retry: bool = False,
+):
+    """List prompt stages or preview one system prompt without calling a model."""
+    from .prompts import EXAMPLES, MODES, TASKS, VERSION, render
+
+    if not stage:
+        typer.echo(VERSION)
+        for name in TASKS:
+            typer.echo(f"{name}  {len(EXAMPLES[name])} examples")
+        return
+    if stage not in TASKS or mode not in MODES:
+        raise typer.BadParameter("Unknown stage or design mode. Run 'verilog-agent prompt'.")
+    typer.echo(render(stage, mode=mode, reference=reference, retry=retry))

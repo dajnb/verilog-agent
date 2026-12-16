@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from .generation import DesignPlan, Generated
 from .models import Candidate, Patch, Spec
+from .prompts import render as prompt_for
 from .semantic_ir import Corrections, SemanticIR, extract
 from .semantic_ir.plan import Inventory, Projection, plan, resolve
 from .semantic_ir.review import Review
@@ -99,9 +100,7 @@ class LanguageModel:
     def generate(self, task, spec, hints):
         result = self.ask(
             Candidate,
-            "Write one complete synthesizable Verilog module matching the "
-            "exact interface. Use plain Verilog without markdown, directives, initial "
-            "blocks, or testbenches. Apply the matching Verilog example in hints if relevant.",
+            prompt_for("Candidate"),
             task=task,
             spec=spec.model_dump(),
             hints=hints,
@@ -111,10 +110,7 @@ class LanguageModel:
     def repair(self, task, spec, hints, source, diagnostic):
         return self.ask(
             Patch,
-            "Repair the smallest faulty RTL fragment indicated by the diagnostic. "
-            "Copy a unique fragment verbatim into old. Put its synthesizable replacement in new. "
-            "Preserve correct behavior and meet the exact user interface. Use hints only if "
-            "relevant. Avoid failed attempts. Do not change the tests, emit logs or hardcode vectors.",
+            prompt_for("Patch"),
             task=task,
             spec=spec.model_dump(),
             diagnostic=diagnostic.model_dump(),

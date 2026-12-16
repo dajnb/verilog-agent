@@ -5,7 +5,8 @@ from typing import Literal
 
 from pydantic import Field
 
-from .review import audit
+from ..prompts import render as prompt_for
+from .review import HEADER, audit
 from .schema import Record, source_quote
 
 
@@ -46,21 +47,6 @@ class Projection(Record):
     questions: tuple[Question, ...]
 
 
-DECOMPOSE = """把硬件需求分解成不重复、可检查的约束。summary 用中文，evidence 逐字连续引用原文。
-覆盖接口、参数化、时钟关系、功能和验证要求。保留否定、条件、优先级和数值。
-条件和结果应在同一项。相同含义只提取一次。忽略标题、背景、行文引导和代码围栏。
-接口声明按完整端口或相关端口组提取，不单独提取模块声明片段、孤立信号名或标点。"""
-PROJECT = """将每个编号需求映射为结构化硬件约束。requirement 使用给定编号。
-每项必须有独立且具体的英文 snake_case name，value 保留实际约束（可使用参数表达式），
-evidence 必须从该编号的引文逐字摘录。多时钟信息放在 clock_domains，参数放在 parameters。
-ports 仅用于端口声明，parameters 仅用于参数定义。条件、输出值、状态转移和优先级归入 behavior。
-仅输出原文明确指定的值，禁止虚构接口名、协议、验证方法、同步策略。没有具体值时用布尔值 true。questions 仅列出尚需澄清的设计选择，每项附中文问题和可用默认值。
-FIFO 数据位宽、深度、反压协议、复位、统计位宽、几乎满和几乎空阈值、同步级数分别使用
-data_width, depth, protocol, reset, counter_width, almost_full_threshold,
-almost_empty_threshold, sync_stages。阈值按已用条目数表示。"""
-
-
-HEADER = re.compile(r"(?ms)^\s*module\s+\w+\s*(?:#\s*\(.*?\)\s*)?\(.*?\)\s*;")
 LABEL = re.compile(
     r"module interface|behavioral clarifications|primary function|key control flow|"
     r"control flow(?: / decision points)?|(?:important )?data processing(?: (?:and|/) signal interactions)?|"
@@ -113,7 +99,7 @@ def source_units(task):
 def inventory(task, ask):
     if not task.strip():
         raise ValueError("请输入硬件需求")
-    result = ask(Inventory, DECOMPOSE, task=task)
+    result = ask(Inventory, prompt_for("Inventory"), task=task)
     clauses = list(source_units(task))
     notes = [s for s in clauses if auxiliary(s)]
     items = []
@@ -185,7 +171,7 @@ def plan(task, ask, emit):
     used = set()
     for attempt in range(3):
         requested = {i: item for i, item in pending.items() if i not in fixed}
-        result = ask(Projection, PROJECT, task=task, requirements=requested)
+        result = ask(Projection, prompt_for("Projection"), task=task, requirements=requested)
         if attempt == 0:
             for i, (key, category, value) in fixed.items():
                 mapping.setdefault(category, {})[key] = {

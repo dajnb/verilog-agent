@@ -187,6 +187,26 @@ verilog-agent run --spec spec.txt --top my_module --tb smoke.v --tb regression.v
 - MVP 将多个模块合并成单文件 RTL，限制预处理指令、初始块和多数系统任务。仅使用可信测试台。示例见 [examples](src/verilog_agent/examples)。仿真结论受测试覆盖范围限制。
 - 每个 EDA 子进程默认限时 15 秒。工具缺失或超时返回 `tool_error`。无效补丁、重复候选和重新规划都消耗修复预算。非通过状态返回非零退出码。
 
+## 统一 Prompt 与示例
+
+[Prompt 目录](src/verilog_agent/prompts/__init__.py) 集中管理 `rtl-v1` 的 14 个调用阶段。每次请求拼接通用约束、阶段规则和 1～3 条[短示例](src/verilog_agent/prompts/examples.py)。30 条独立示例分别给出输入、正确做法和常见错误，两个 RTL 生成入口共用同一组示例。选择只依赖阶段和验证模式，不查询数据库，也不根据题号选择答案。
+
+```bash
+# 离线列出阶段，预览生成和验证提示词
+verilog-agent prompt
+verilog-agent prompt Generated
+verilog-agent prompt Suite --reference model
+verilog-agent prompt DesignPlan --mode planned
+
+# 真实模型运行前五题。第二条关闭示例，保留相同规则，供单独做对照实验
+verilog-agent batch benchmarks/scalebench15/tasks.jsonl --limit 5
+VERILOG_AGENT_FEW_SHOT=0 verilog-agent batch benchmarks/scalebench15/tasks.jsonl --limit 5
+```
+
+使用 `--auto-tb` 时，生成流程先保存初始候选 `generated/*.v`，再独立规划验证。规划器和期望值复核器均看不到候选源码。验证规划失败时可单独检查初稿，只有通过全部内部检查的版本才写入 `verified.v`。对于明确要求某个输入闲置、时钟不得参与数据运算等否定约束，覆盖检查还会核对 Yosys 网表中的实际连接。
+
+[五题实测记录](benchmarks/scalebench15/prompt-v1.md) 分别列出 Agent 自检、独立仿真和外部等价检查结果。
+
 ## 批量输入
 
 [ScaleBench 15 题](benchmarks/scalebench15/tasks.jsonl) 取自 [CorrectRTL 的固定版本](https://github.com/hkust-zhiyao/CorrectRTL/tree/83667827dd84b8b08a603dbc53d94ac2953b4779/ScaleBench)，沿用官方题号。仅导入原始题面和顶层模块名，保留 [MIT 许可](benchmarks/scalebench15/LICENSE)。每道题的 `spec` 已按上游清单的 SHA-256 校验。该子集全部为时序题。

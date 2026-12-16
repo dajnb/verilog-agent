@@ -4,6 +4,7 @@ import json
 import re
 
 from .eda import check_interface, verify
+from .prompts import render as prompt_for
 from .reference_model import evaluate, observed, probes, select_reference
 from .semantic_ir.schema import Record
 from .verification_planner import (
@@ -322,8 +323,83 @@ def simulation_coverage(plan, vectors, log):
     }
 
 
+def input_usage_check(item, spec, module):
+    """Check explicit negative input constraints against elaborated bit IDs."""
+    quote = item.get("evidence", "")
+    ports = module.get("ports", {})
+    # Only apply deterministic evidence when the clause identifies one input unambiguously.
+    clauses = re.split(r"[;；。]", quote.strip().rstrip("。;；"))
+    exclusive = None
+    if len(clauses) == 2:
+        exclusive = re.fullmatch(
+            r"\s*only `?(\w+)`? (?:drives|controls) (?:the )?reset(?: behavior)?\.?\s*",
+            clauses[1],
+            re.IGNORECASE,
+        )
+    if len(clauses) > 1 and not exclusive:
+        return None
+    clause = clauses[0]
+    names = [
+        name
+        for name, port in ports.items()
+        if port["direction"] == "input"
+        and re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", clause)
+    ]
+    if len(names) != 1 or re.search(
+        r"\b(?:if|when|unless|and|or)\b|如果|当|[.]\s+\S", clause, re.IGNORECASE
+    ):
+        return None
+    name = names[0]
+    port = ports[name]
+    clock_only = name == spec.ir.timing.clock.value and re.search(
+        r"(?:must not|never|do not|禁止|不得).*?(?:data (?:operand|input)|用作数据)",
+        clause,
+        re.IGNORECASE,
+    )
+    unused = re.search(
+        r"\b(?:unused (?:port|input)|is unused|not used in any logic)\b|不参与任何逻辑|未使用",
+        clause,
+        re.IGNORECASE,
+    )
+    if not (clock_only or unused):
+        return None
+    bits = set(port["bits"])
+    if any(bits.intersection(p["bits"]) for p in ports.values() if p["direction"] != "input"):
+        return False
+    cells = module["cells"].values()
+    uses = [
+        (cell["type"], pin)
+        for cell in cells
+        for pin, connected in cell["connections"].items()
+        if bits.intersection(connected)
+    ]
+    if clock_only and not exclusive:
+        return bool(uses) and all(
+            pin == "CLK" and re.fullmatch(r"\$[as]?dff\w*", kind) for kind, pin in uses
+        )
+    if not unused:
+        return None
+    if uses:
+        return False
+    # If the same clause specifies an exclusive reset, prove the reset connection too.
+    if exclusive:
+        reset = exclusive[1]
+        flops = [c for c in cells if c["type"].startswith("$adff")]
+        return (
+            bool(flops)
+            and reset == spec.ir.timing.reset.value
+            and reset in ports
+            and all(c["connections"].get("ARST") == ports[reset]["bits"] for c in flops)
+        )
+    return True
+
+
 def absence_check(item, spec, netlist, top):
     # Negative requirements have no implementing line. Check elaborated hardware instead.
+    if item.get("evidence") and spec.ir and top in netlist.get("modules", {}):
+        usage = input_usage_check(item, spec, netlist["modules"][top])
+        if usage is not None:
+            return usage
     if spec.timing != "combinational":
         return None
     for path, pattern in (
@@ -370,9 +446,7 @@ def coverage(model, task, spec, source, cases, netlist, top):
     requirements = spec.requirements["requirements"]
     trace = model.ask(
         Trace,
-        "Independently inspect numbered RTL against the requirements. For each ID cite exact "
-        "1-based implementing line numbers. For omissions or contradictions return empty lines. "
-        "Do not claim evidence from comments. Verification-only requirements need no RTL lines.",
+        prompt_for("Trace"),
         task=task,
         requirements=[(r["id"], r["summary"]) for r in requirements],
         rtl=list(enumerate(lines, 1)),

@@ -4,6 +4,7 @@ import re
 from typing import Literal
 
 from .models import Spec
+from .prompts import render as prompt_for
 from .semantic_ir.schema import Record
 
 # Keep numerical features independent of the model's judgment.
@@ -134,14 +135,6 @@ def level(score):
     return "medium" if score >= 2 else "simple"
 
 
-REVIEW = """根据 task 原文独立检查 RTL 结构，再与 features 的初判逐项比对。初判可能漏掉隐含特征。
-- fsm 包括多个命名控制状态之间的条件转移，即使没有出现“状态机”一词也应判 true。仅有时钟不算。
-- memory 包括存储阵列或多项队列。datapath 指多级运算。protocol 指通信协议。
-- parameterized 指可配置位宽或结构。sequential 指时序逻辑。
-排除测试台特征、否定项和没有依据的实现猜测。只返回需要更正的特征，每项一次，
-present 为修正后的布尔值，evidence 必须是 task 原文中的连续非空片段。初判全部正确才返回空列表。"""
-
-
 def decide(task: str, spec: Spec, ask=None) -> Decision:
     features, conflicts = extract_features(task, spec)
     initial = sum(breakdown(features).values())
@@ -166,7 +159,13 @@ def decide(task: str, spec: Spec, ask=None) -> Decision:
     if triggers and ask is not None:
         try:
             result = RouteReview.model_validate(
-                ask(RouteReview, REVIEW, task=task, features=features.copy(), conflicts=conflicts)
+                ask(
+                    RouteReview,
+                    prompt_for("RouteReview"),
+                    task=task,
+                    features=features.copy(),
+                    conflicts=conflicts,
+                )
             )
             seen = set()
             for item in result.judgments:

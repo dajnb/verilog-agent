@@ -2,6 +2,7 @@
 
 from pydantic import Field
 
+from .prompts import render as prompt_for
 from .semantic_ir.schema import Record
 
 
@@ -56,26 +57,9 @@ def plan_tests(model, task, spec, inputs, outputs, clock, reference, feedback, g
     structural = {r["id"] for r in items if r.get("kind") == "structural"}
     if not requirements:
         raise ValueError("Automatic tests require atomic requirement IDs")
-    oracle = (
-        "Python calculates all expected values. Return expected=[] in every row. "
-        "Use ONLY the supplied goal names verbatim in case.goal. Choose the relevant subset. "
-        "recovery means reset after saturation then accumulate again. overflow means crossing "
-        "from below the limit. Use nonzero data when testing hold."
-        if reference != "model"
-        else "Include expected output bit patterns in listed order for each row. "
-        "Describe stimulus conditions in goal, without revealing the expected output."
-    )
     suite = model.ask(
         Suite,
-        "Plan a compact black-box test suite and its stimulus together. Put structural "
-        "requirements in review_only, observable goals in cases. Cover every supplied ID. "
-        "Use the structural_ids as a guide. Group related IDs under one case when applicable. "
-        "Include reset, hold, boundaries and overflow when applicable. Return 2-32 distinct "
-        "test steps in one continuous sequence. Each row.case is the 1-based INDEX into "
-        "cases, never a requirement ID. Exercise every case. Use all inputs except the clock "
-        "in listed order. Use unsigned decimal bit patterns. For sequential designs assert "
-        "reset first if present, then release it. One active edge per row. Sample after it. "
-        + oracle,
+        prompt_for("Suite", reference=reference),
         task=task,
         goals=goals,
         requirements=requirements,
@@ -113,14 +97,7 @@ def review_vectors(model, task, spec, plan, vectors, inputs, outputs):
     doc = spec.requirements
     review = model.ask(
         IndependentReview,
-        "Independently compute every output for each numbered input in the continuous sequence. "
-        "expected must contain ONLY unsigned decimal output values, in port order. "
-        "For one output, each inner array is [value], never include a width, step or case number. "
-        "Sample after each active edge. A witness must be a step "
-        "assigned to that case that actually triggers its goal, considering previous state. "
-        "Return one witness per realized case, omit unrealized cases. List missing observable "
-        "requirements, mislabeled cases, missing boundary or reset tests in missing. "
-        "Do not request simulation of structural requirements. Empty missing if complete.",
+        prompt_for("IndependentReview"),
         task=task,
         decisions=doc.get("decisions", {}),
         requirements=[(r["id"], r["summary"]) for r in doc["requirements"]],

@@ -8,12 +8,25 @@ Sign = Literal["signed", "unsigned"]
 
 
 def source_quote(text: str, quote: str) -> str:
-    """Recover the original span only when tokens match across whitespace."""
+    """Recover exact source spans across whitespace or Markdown inline code delimiters."""
     if quote in text or not quote.strip():
         return quote
     pattern = r"\s+".join(re.escape(token) for token in quote.split())
     match = re.search(pattern, text)
-    return match[0] if match else quote
+    if match:
+        return match[0]
+    if "`" in text and "`" not in quote:
+        # Map back to the original text. Never drop operators, negations or Verilog macros.
+        delimiters = {
+            i
+            for span in re.finditer(r"(?<!`)`[^`\n]+`(?![`a-zA-Z0-9_$])", text)
+            for i in (span.start(), span.end() - 1)
+        }
+        offsets = [i for i in range(len(text)) if i not in delimiters]
+        match = re.search(pattern, "".join(text[i] for i in offsets))
+        if match:
+            return text[offsets[match.start()] : offsets[match.end() - 1] + 1]
+    return quote
 
 
 class Record(BaseModel):

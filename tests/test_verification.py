@@ -89,6 +89,39 @@ def design(sequential=False):
     )
 
 
+def test_absence_requires_elaborated_evidence():
+    spec = design(True)
+    ports = {
+        "clk": {"direction": "input", "bits": [1]},
+        "spare": {"direction": "input", "bits": [2]},
+        "rst_n": {"direction": "input", "bits": [5]},
+        "out": {"direction": "output", "bits": [4]},
+    }
+    pins = {"CLK": [1], "D": [3], "Q": [4], "ARST": [5]}
+    module = {"ports": ports, "cells": {"ff": {"type": "$adff", "connections": pins}}}
+
+    def check(quote):
+        return absence_check({"evidence": quote}, spec, {"modules": {"top": module}}, "top")
+
+    clock = "The implementation must not use `clk` as a data operand."
+    spare = "The `spare` input is unused"
+    reset = spare + "; only `rst_n` drives the reset behavior."
+    assert check(clock) is True
+    assert check(spare) is True
+    assert check(reset) is True
+    assert check(spare + " when idle") is None
+    assert check(spare + "; out must stay low") is None
+    pins["ARST"] = [3]
+    assert check(reset) is False
+    pins["D"] = [1]
+    assert check(clock) is False
+    pins["D"] = [2]
+    assert check(spare) is False
+    pins["D"] = [3]
+    ports["out"]["bits"] = [2]
+    assert check(spare) is False
+
+
 class Model(Demo):
     def __init__(self):
         self.calls = []

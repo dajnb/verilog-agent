@@ -311,6 +311,23 @@ def test_unsubstantiated_conflict_requires_second_review():
     assert reviewed_clock(conflict)["status"] == "incomplete"
 
 
+def test_fixed_header_rejects_invented_ports_but_accepts_missing_declarations():
+    task = "module sample(input clk, output [1:0] code);\nInternal reg pending"
+    findings = tuple(
+        Finding(action="add", path=f"/ports/{name}", value=value, evidence=quote, reason="missing")
+        for name, value, quote in (
+            ("pending", "reg pending", "reg pending"),
+            ("code", "output [1:0] code", "output [1:0] code"),
+        )
+    )
+    rounds = iter([Review(findings=findings), Review(findings=())])
+    mapping = {}
+    result = audit(task, mapping, {}, lambda *a, **kw: next(rounds), lambda *a, **kw: None)
+    assert set(mapping["ports"]) == {"code"}
+    assert result["warnings"][0]["warning"] == "outside_declared_interface"
+    assert not result["unresolved"]
+
+
 def test_behavior_in_wrong_category_is_not_structural():
     assert structural_path("/parameters/width_name")
     assert structural_path("/ports/q", "output [7:0] q")

@@ -4,11 +4,27 @@ import pytest
 from pydantic import ValidationError
 
 from verilog_agent.semantic_ir import Clarification, apply_edits, extract
-from verilog_agent.semantic_ir.schema import Corrections, Fact, SemanticIR, Timing
+from verilog_agent.semantic_ir.schema import (
+    Corrections,
+    Fact,
+    SemanticIR,
+    Timing,
+    source_quote,
+)
 from verilog_agent.semantic_ir.validator import validate
 
 TASK = "module foo(output signed [7:0] y); combinational constant"
 UNKNOWN = {"value": None, "status": "unknown", "evidence": None}
+
+
+def test_markdown_evidence_must_still_match_operators_and_words():
+    text = "The flag `valid` follows `~pending` on a rising edge."
+    quote = source_quote(text, "flag valid follows ~pending on")
+    assert quote == "flag `valid` follows `~pending` on"
+    assert source_quote(text, "flag valid follows pending on") not in text
+    assert source_quote(text, "flag valid follows ~pending on a falling edge") not in text
+    macros = "use `LEFT | `RIGHT as mask"
+    assert source_quote(macros, "use LEFT | RIGHT as mask") not in macros
 
 
 def explicit(value):

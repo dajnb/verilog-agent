@@ -9,6 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import Field
 
 from .models import Spec
+from .prompts import render as prompt_for
 from .routing import Decision, decide
 from .semantic_ir.schema import Record
 
@@ -106,11 +107,7 @@ def audit_code(model, context_data, files, emit):
     data = {k: v for k, v in context_data.items() if k != "hints"}
     result = model.ask(
         CodeReview,
-        "Audit RTL against original requirements and interface. Check reset, widths, priority, "
-        "boundary behavior and dependencies. List concrete functional errors only. "
-        "In an edge-triggered always block a register with no assignment on a path holds "
-        "its value. This is legal, does not infer a latch and needs no explicit self-assignment. "
-        "Style suggestions are warnings. Empty arrays if clean.",
+        prompt_for("CodeReview"),
         requirements=data,
         rtl=files,
     )
@@ -147,23 +144,9 @@ def workflow(model, emit):
     def planner(state):
         top = state["top"]
         mode = state["mode"]
-        instructions = {
-            "hierarchical": "Split into 2-8 connected modules with top integrating children.",
-            "planned": "Plan exactly one block using the supplied top name.",
-            "adaptive": "Prefer one block for a cohesive design. Split into 2-8 connected "
-            "modules only for distinct responsibilities, with top integrating children.",
-        }
         plan = model.ask(
             DesignPlan,
-            "Plan synthesizable RTL. Specify exact module port declarations, widths, internal "
-            "signals, control states, timing and checks. Dependencies list only directly instantiated "
-            "module names. "
-            + instructions[mode]
-            + (
-                " Revise the architecture to fix the supplied failures. Avoid failed changes."
-                if state.get("repair_feedback")
-                else ""
-            ),
+            prompt_for("DesignPlan", mode=mode),
             task=state["task"],
             top=top,
             interface=state["spec"].ir.model_dump() if state["spec"].ir else None,
@@ -192,17 +175,7 @@ def workflow(model, emit):
             for attempt in range(2):
                 result = model.ask(
                     Generated,
-                    f"Output one Verilog module named {block.name} only. "
-                    "Other modules are already compiled separately. Do not include their definitions. "
-                    "Follow original task and fixed interface over hints. Instantiate all dependencies. "
-                    "No markdown, directives, initial blocks, delays or testbench. Report covered integer IDs."
-                    + (
-                        " Previous response failed module name/count check. Start with module "
-                        + block.name
-                        + "."
-                        if attempt
-                        else ""
-                    ),
+                    prompt_for("Generated", target=block.name, retry=bool(attempt)),
                     context=state["context"],
                     target=block.name,
                     repair_feedback=state.get("repair_feedback"),

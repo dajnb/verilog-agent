@@ -131,13 +131,6 @@ def run(
             save(directory / "semantic_ir.json", {"schema_version": "1.0", **spec.ir.model_dump()})
         emit("spec", **spec.model_dump(exclude={"ir", "requirements"}))
         executor = VerificationExecutor(directory, top, spec, tests, timeout, emit)
-        if auto_tb:
-            try:
-                executor.prepare(model, task)
-            except ValueError as exc:
-                failure = Diagnostic(stage="oracle", kind="verification", message=str(exc))
-                repairs.record(current, "prepare_tests", None, failure, "stop")
-                return finish("error", str(exc))
         hints = retrieve()
         state = None
         if seed is not None:
@@ -156,6 +149,13 @@ def run(
             source = "\n".join(files.values())
         else:
             source = model.generate(task, spec, hints)
+        if auto_tb:
+            try:
+                executor.prepare(model, task)
+            except ValueError as exc:
+                failure = Diagnostic(stage="oracle", kind="verification", message=str(exc))
+                repairs.record(current, "prepare_tests", None, failure, "stop")
+                return finish("error", str(exc))
         while True:
             folder = stage_source(source)
             if method == "replan":
