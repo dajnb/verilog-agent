@@ -1,31 +1,13 @@
 """Plan black-box checks from the spec, then render a fixed, self-checking bench."""
 
+import json
 import re
 from collections import Counter
 
-from pydantic import Field
-
+from .eda import check_interface, verify
+from .reference_model import evaluate, select_reference
 from .semantic_ir.schema import Record
-
-
-class Scenario(Record):
-    goal: str = Field(min_length=1)
-    ids: tuple[int, ...] = Field(min_length=1)
-
-
-class VerificationPlan(Record):
-    cases: tuple[Scenario, ...] = Field(min_length=1, max_length=32)
-    review_only: tuple[int, ...]
-
-
-class Vector(Record):
-    case: int
-    inputs: tuple[int, ...]
-    expected: tuple[int, ...]
-
-
-class Vectors(Record):
-    rows: tuple[Vector, ...] = Field(min_length=2, max_length=128)
+from .verification_planner import plan_tests
 
 
 class Binding(Record):
@@ -68,26 +50,6 @@ def interface(spec, top):
     if not outputs or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", top) or top == "tb":
         raise ValueError("Invalid DUT name or missing outputs")
     return inputs, outputs, clock
-
-
-def check_plan(plan, ids):
-    tested = {i for case in plan.cases for i in case.ids}
-    review = set(plan.review_only)
-    if (tested | review) != ids:
-        raise ValueError(
-            f"Partition all IDs: missing={sorted(ids - tested - review)}, "
-            f"unknown={sorted((tested | review) - ids)}"
-        )
-
-    # Models may also cite structural IDs in a case. Never count these as simulated.
-    cases = []
-    for case in plan.cases:
-        observable = tuple(i for i in case.ids if i not in review)
-        if observable:
-            cases.append(Scenario(goal=case.goal, ids=observable))
-    if not cases:
-        raise ValueError("Plan needs observable output checks")
-    return VerificationPlan(cases=tuple(cases), review_only=tuple(sorted(review)))
 
 
 def literal(width, value):
@@ -167,100 +129,65 @@ def render(top, spec, plan, vectors):
     return "\n".join(lines) + "\n"
 
 
-def extension_reference(task, spec, vectors, inputs, outputs, emit):
-    """Calculate pure widening with integer arithmetic before freezing the oracle."""
-    if spec.timing != "combinational" or len(inputs) != 1 or len(outputs) != 1:
-        return vectors
-    if re.search(
-        r"禁止|不得|不要|取反|移位|再将|异或|加法|减法|\b(no sign|without|not |invert|shift|xor|add|subtract|then)\b",
-        task,
-        re.IGNORECASE,
-    ):
-        return vectors
-    src, dst = next(iter(inputs.values())), next(iter(outputs.values()))
-    signed = re.search(
-        r"(?<![a-z])sign(?:ed)?[ -]exten|preserve the signed two.s complement|(?<!无)符号扩展",
-        task,
-        re.IGNORECASE,
-    )
-    zero = re.search(r"zero[ -]exten|零扩展|无符号扩展", task, re.IGNORECASE)
-    if src >= dst or bool(signed) == bool(zero):
-        return vectors
-    rows = []
-    for row in vectors.rows:
-        if len(row.inputs) != 1 or len(row.expected) != 1:
-            raise ValueError("Widening requires one input and one output")
-        value = row.inputs[0]
-        if signed and value & (1 << (src - 1)):
-            value -= 1 << src
-        rows.append(row.model_copy(update={"expected": (value % (1 << dst),)}))
-    emit(
-        "reference",
-        kind="sign_extension" if signed else "zero_extension",
-        corrected=sum(a != b for a, b in zip(rows, vectors.rows)),
-    )
-    return Vectors(rows=tuple(rows))
+class VerificationExecutor:
+    """Keep the same benches and expectations across all repair rounds."""
 
+    def __init__(self, directory, top, spec, tests, timeout, emit):
+        self.top, self.spec = top, spec
+        self.timeout, self.emit = timeout, emit
+        self.benches = []
+        for index, test in enumerate(tests):
+            filename = f"tb{index}.v"
+            (directory / filename).write_bytes(test.read_bytes())
+            self.benches.append(filename)
+        self.directory = directory
 
-def prepare(model, task, spec, top, emit):
-    inputs, outputs, clock = interface(spec, top)
-    doc = spec.requirements or {}
-    requirements = [(item["id"], item["summary"]) for item in doc.get("requirements", [])]
-    if not requirements:
-        raise ValueError("Automatic tests require atomic requirement IDs")
-    context = {
-        "task": task,
-        "requirements": requirements,
-        "decisions": doc.get("decisions", {}),
-        "inputs": list(inputs.items()),
-        "outputs": list(outputs.items()),
-        "clock": clock,
-        "timing": spec.ir.timing.model_dump(),
-    }
-    feedback = ""
-    for attempt in range(2):
-        plan = model.ask(
-            VerificationPlan,
-            "Plan a compact black-box test suite independent of the RTL. Group related "
-            "observable behaviors into cases with atomic IDs. Include reset, hold, normal "
-            "and boundary cases when applicable. Assign testbench/verification goals to cases. "
-            "Put structural constraints such as port declarations, module name and no clock/reset in "
-            "review_only. Cover every supplied ID. Case numbers start at 1.",
-            **context,
-            feedback=feedback,
+    def prepare(self, model, task):
+        inputs, outputs, clock = interface(self.spec, self.top)
+        kind = select_reference(task, self.spec, inputs, outputs)
+        feedback = ""
+        for attempt in range(2):
+            try:
+                plan, stimuli = plan_tests(
+                    model, task, self.spec, inputs, outputs, clock, kind, feedback
+                )
+                vectors = evaluate(kind, self.spec, stimuli, inputs, outputs)
+                bench = render(self.top, self.spec, plan, vectors)
+                break
+            except ValueError as exc:
+                if attempt:
+                    raise
+                feedback = str(exc)
+                self.emit("retry_plan", reason=feedback)
+        self.plan, self.vectors = plan, vectors
+        self.emit("verification_plan", cases=len(plan.cases), review_only=plan.review_only)
+        self.emit("reference", kind=kind)
+        self.stage = f"regression{len(self.benches)}" if self.benches else "smoke"
+        self.benches.append("auto_tb.v")
+        (self.directory / "auto_tb.v").write_text(bench)
+        (self.directory / "verification_plan.json").write_text(plan.model_dump_json(indent=2))
+        (self.directory / "vectors.json").write_text(vectors.model_dump_json(indent=2))
+        self.emit("testbench", vectors=len(vectors.rows), file="auto_tb.v", stage=self.stage)
+
+    def verify(self, folder):
+        if self.spec.ir:
+            error = check_interface(folder, self.top, self.spec.ir, self.timeout, self.emit)
+            if error:
+                return error
+        return verify(folder, self.top, self.benches, self.timeout, self.emit)
+
+    def check_coverage(self, model, task, source, folder):
+        cases = simulation_coverage(
+            self.plan, self.vectors, (folder / f"{self.stage}.log").read_text()
         )
-        try:
-            plan = check_plan(plan, {i for i, _ in requirements})
-            break
-        except ValueError as exc:
-            if attempt:
-                raise
-            feedback = str(exc)
-            emit("retry_plan", reason=feedback)
-    emit("verification_plan", cases=len(plan.cases), review_only=plan.review_only)
-    feedback = ""
-    for attempt in range(2):
-        vectors = model.ask(
-            Vectors,
-            "Derive self-checking vectors from the original specification. One continuous "
-            "sequence, 2-128 rows. case is the 1-based index of a planned case. Exercise all cases. "
-            "Each row has all inputs (excluding clock) and all expected outputs in listed order. "
-            "Use unsigned decimal integers for bit patterns, including two's complement. "
-            "Use distinct stimuli. For sequential logic assert reset first, then release it. "
-            "One active edge per row, check outputs AFTER that edge. Never reset implicitly.",
-            **context,
-            cases=[{"case": i, **c.model_dump()} for i, c in enumerate(plan.cases, 1)],
-            feedback=feedback,
-        )
-        try:
-            vectors = extension_reference(task, spec, vectors, inputs, outputs, emit)
-            bench = render(top, spec, plan, vectors)
-            return plan, vectors, bench
-        except ValueError as exc:
-            if attempt:
-                raise
-            feedback = str(exc)
-            emit("retry_vectors", reason=feedback)
+        netlist = json.loads((folder / "netlist.json").read_text())
+        evidence = coverage(model, task, self.spec, source, cases, netlist, self.top)
+        for path in (folder, self.directory):
+            (path / "coverage.json").write_text(
+                json.dumps(evidence, indent=2, ensure_ascii=False) + "\n"
+            )
+        self.emit("coverage", total=evidence["total"], missing=evidence["missing"])
+        return not evidence["missing"]
 
 
 def simulation_coverage(plan, vectors, log):

@@ -10,7 +10,8 @@ from .models import Candidate, Patch, Spec
 from .semantic_ir import Corrections, SemanticIR, extract
 from .semantic_ir.plan import Inventory, Projection, plan, resolve
 from .semantic_ir.review import Review
-from .verification import Trace, Vectors, VerificationPlan
+from .verification import Trace
+from .verification_planner import Suite
 
 
 class LanguageModel:
@@ -55,8 +56,7 @@ class LanguageModel:
                     Generated,
                     DesignPlan,
                     Trace,
-                    Vectors,
-                    VerificationPlan,
+                    Suite,
                 )
                 else 1200,
                 messages=[

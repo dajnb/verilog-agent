@@ -5,21 +5,24 @@ import pytest
 
 from verilog_agent.agent import EXAMPLES, Demo, run
 from verilog_agent.models import Spec
+from verilog_agent.reference_model import evaluate, select_reference
 from verilog_agent.semantic_ir.schema import SemanticIR, Timing
 from verilog_agent.verification import (
     Binding,
-    Scenario,
     Trace,
-    Vector,
-    Vectors,
-    VerificationPlan,
     absence_check,
-    check_plan,
     coverage,
-    extension_reference,
     port_check,
     render,
     simulation_coverage,
+)
+from verilog_agent.verification_planner import (
+    Scenario,
+    Suite,
+    Vector,
+    Vectors,
+    VerificationPlan,
+    check_plan,
 )
 
 PLAN = VerificationPlan(
@@ -95,7 +98,7 @@ class Model(Demo):
         self.calls.append(schema)
         if schema is not Trace:
             assert "rtl" not in context
-        return {VerificationPlan: PLAN, Vectors: VECTORS, Trace: self.trace}[schema]
+        return {Suite: Suite(**PLAN.model_dump(), rows=VECTORS.rows), Trace: self.trace}[schema]
 
 
 def test_auto_repair_keeps_original_oracle(tmp_path):
@@ -110,7 +113,7 @@ def test_auto_repair_keeps_original_oracle(tmp_path):
         seed=(EXAMPLES / "broken.v").read_text(),
     )
     assert report["status"] == "passed" and report["repairs"] == 1
-    assert model.calls == [VerificationPlan, Vectors, Trace]
+    assert model.calls == [Suite, Trace]
     path = Path(report["directory"])
     assert "MISMATCH" in (path / "round-0/smoke.log").read_text()
     assert "VECTOR_PASS 2 2" in (path / "round-1/smoke.log").read_text()
@@ -206,19 +209,36 @@ def test_review_only_ids_are_not_counted_as_simulation():
 
 def test_signed_widening_calculated_before_simulation():
     wrong = Vectors(rows=(Vector(case=1, inputs=(170,), expected=(65362,)), VECTORS.rows[1]))
-    result = extension_reference(
-        (EXAMPLES / "spec.txt").read_text(),
-        design(),
-        wrong,
-        {"x": 8},
-        {"y": 16},
-        lambda *a, **kw: None,
-    )
+    args = (design(), {"x": 8}, {"y": 16})
+    kind = select_reference((EXAMPLES / "spec.txt").read_text(), *args)
+    result = evaluate(kind, args[0], wrong, *args[1:])
     assert result.rows[0].expected == (0xFFAA,)
-    assert (
-        extension_reference("sign extend then invert", design(), wrong, {"x": 8}, {"y": 16}, print)
-        == wrong
+    assert select_reference("sign extend then invert", *args) == "model"
+
+
+def test_accumulator_reference_continuous_across_cases():
+    spec = design(True)
+    timing = spec.ir.timing.model_copy(
+        update={
+            "reset_value": spec.ir.timing.reset_value.model_copy(
+                update={"value": 0, "status": "explicit", "evidence": "0"}
+            )
+        }
     )
+    spec = spec.model_copy(update={"ir": spec.ir.model_copy(update={"timing": timing})})
+    inputs, outputs = {"din": 8, "rst_n": 1, "en": 1}, {"sum": 8}
+    kind = select_reference((EXAMPLES / "sat_acc8.txt").read_text(), spec, inputs, outputs)
+    assert kind == "saturating_accumulator"
+    stimuli = Vectors(
+        rows=tuple(
+            Vector(case=i, inputs=values, expected=())
+            for i, values in enumerate(
+                [(3, 0, 1), (200, 1, 1), (100, 1, 0), (100, 1, 1), (10, 1, 1), (0, 0, 0)], 1
+            )
+        )
+    )
+    result = evaluate(kind, spec, stimuli, inputs, outputs)
+    assert [r.expected[0] for r in result.rows] == [0, 200, 200, 255, 255, 0]
 
 
 def test_port_and_bench_evidence_without_rtl_lines():

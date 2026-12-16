@@ -5,12 +5,12 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-from . import verification
-from .eda import ToolError, check_interface, verify
+from .eda import ToolError
 from .generation import audit_code, workflow
 from .models import Diagnostic, Patch, Spec
 from .retrieval import rank
 from .semantic_ir import Clarification
+from .verification import VerificationExecutor
 
 EXAMPLES = Path(__file__).parent / "examples"
 
@@ -120,23 +120,13 @@ def run(
         if not tests and not auto_tb:
             raise ValueError("a self-checking testbench is required")
         (directory / "spec.txt").write_text(task)
-        benches = []
-        for index, test in enumerate(tests):
-            filename = f"tb{index}.v"
-            (directory / filename).write_bytes(test.read_bytes())
-            benches.append(filename)
         spec = model.parse(task, emit)
         if spec.ir:
             save(directory / "semantic_ir.json", {"schema_version": "1.0", **spec.ir.model_dump()})
         emit("spec", **spec.model_dump(exclude={"ir", "requirements"}))
+        executor = VerificationExecutor(directory, top, spec, tests, timeout, emit)
         if auto_tb:
-            plan, vectors, bench = verification.prepare(model, task, spec, top, emit)
-            save(directory / "verification_plan.json", plan.model_dump())
-            save(directory / "vectors.json", vectors.model_dump())
-            (directory / "auto_tb.v").write_text(bench)
-            benches.append("auto_tb.v")
-            stage = "smoke" if not tests else f"regression{len(tests)}"
-            emit("testbench", vectors=len(vectors.rows), file="auto_tb.v", stage=stage)
+            executor.prepare(model, task)
         hints = retrieve()
         state = None
         if seed is not None:
@@ -166,9 +156,7 @@ def run(
                 r"`|\$(?!(signed|unsigned|clog2|bits)\b)|\b(?:initial|final|bind|force)\b", source
             ):
                 return finish("failed", "unsupported_rtl")
-            error = check_interface(folder, top, spec.ir, timeout, emit) if spec.ir else None
-            if not error:
-                error = verify(folder, top, benches, timeout, emit)
+            error = executor.verify(folder)
             if not error and state:
                 report = (
                     state["review"]
@@ -180,17 +168,8 @@ def run(
                     error = Diagnostic(
                         stage="code_review", kind="logic", message=" ".join(report.errors)
                     )
-            if not error and auto_tb:
-                cases = verification.simulation_coverage(
-                    plan, vectors, (folder / f"{stage}.log").read_text()
-                )
-                netlist = json.loads((folder / "netlist.json").read_text())
-                evidence = verification.coverage(model, task, spec, source, cases, netlist, top)
-                save(folder / "coverage.json", evidence)
-                save(directory / "coverage.json", evidence)
-                emit("coverage", total=evidence["total"], missing=evidence["missing"])
-                if evidence["missing"]:
-                    return finish("failed", "coverage_gap")
+            if not error and auto_tb and not executor.check_coverage(model, task, source, folder):
+                return finish("failed", "coverage_gap")
             if not error:
                 (directory / "verified.v").write_text(source)
                 return finish("passed", "all_checks_passed")
