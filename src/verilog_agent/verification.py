@@ -2,12 +2,18 @@
 
 import json
 import re
-from collections import Counter
 
 from .eda import check_interface, verify
-from .reference_model import evaluate, select_reference
+from .reference_model import evaluate, observed, probes, select_reference
 from .semantic_ir.schema import Record
-from .verification_planner import plan_tests
+from .verification_planner import (
+    Scenario,
+    Vector,
+    Vectors,
+    VerificationPlan,
+    plan_tests,
+    review_vectors,
+)
 
 
 class Binding(Record):
@@ -129,6 +135,88 @@ def render(top, spec, plan, vectors):
     return "\n".join(lines) + "\n"
 
 
+def strengthen(kind, spec, inputs, outputs, plan, vectors, patterns):
+    """Only append probes. Never change the state history of an existing vector."""
+    if any(not 1 <= r.case <= len(plan.cases) for r in vectors.rows):
+        raise ValueError("Unexpected case number in planned vectors")
+    hits = observed(kind, spec, inputs, vectors)
+    rows = list(vectors.rows)
+    cases = list(plan.cases)
+    added = []
+
+    def append_probe(number, goal):
+        if len(rows) + len(patterns[goal]) > 128 or len(cases) > 32:
+            raise ValueError("Reserve space for missing boundary tests. Use a shorter plan")
+        added.append({"case": number, "goal": goal, "first_step": len(rows) + 1})
+        rows.extend(Vector(case=number, inputs=values, expected=()) for values in patterns[goal])
+
+    def find(number, goal, sequence, tags):
+        return next(
+            (
+                i
+                for i, (r, events) in enumerate(zip(sequence, tags), 1)
+                if r.case == number and goal in events
+            ),
+            None,
+        )
+
+    for number, case in enumerate(plan.cases, 1):
+        if case.goal not in patterns:
+            raise ValueError(f"Use exact goal names from {list(patterns)} instead of {case.goal}")
+        if not find(number, case.goal, vectors.rows, hits):
+            append_probe(number, case.goal)
+    missing = patterns.keys() - set().union(*hits)
+    planned = {case.goal for case in cases}
+    for goal in sorted(missing - planned):
+        # Boundary probes do not claim extra requirement IDs.
+        cases.append(Scenario(goal=goal, ids=()))
+        append_probe(len(cases), goal)
+    plan = VerificationPlan(cases=tuple(cases), review_only=plan.review_only)
+    vectors = evaluate(kind, spec, Vectors(rows=tuple(rows)), inputs, outputs)
+    hits = observed(kind, spec, inputs, vectors)
+    witnesses = {i: find(i, case.goal, vectors.rows, hits) for i, case in enumerate(cases, 1)}
+    if not all(witnesses.values()) or patterns.keys() - set().union(*hits):
+        raise ValueError("Incomplete functional coverage after adding probes")
+    # A boundary verification requirement needs observed exact-limit AND crossing steps.
+    # A planner may incorrectly mark it review-only or link it to a saturated hold.
+    boundary_ids = {
+        r["id"]
+        for r in (spec.requirements or {}).get("requirements", [])
+        if r.get("paths") == ["/verification/coverage_saturation_boundary"]
+    }
+    if kind == "saturating_accumulator" and boundary_ids and "exact_limit" in patterns:
+        boundary_cases = {
+            row.case
+            for row, tags in zip(vectors.rows, hits)
+            if tags.intersection({"exact_limit", "overflow"})
+        }
+        cases = [
+            Scenario(
+                goal=case.goal,
+                ids=tuple(
+                    sorted(
+                        (set(case.ids) - boundary_ids)
+                        | (boundary_ids if n in boundary_cases else set())
+                    )
+                ),
+            )
+            for n, case in enumerate(cases, 1)
+        ]
+        plan = VerificationPlan(
+            cases=tuple(cases), review_only=tuple(sorted(set(plan.review_only) - boundary_ids))
+        )
+    return (
+        plan,
+        vectors,
+        {
+            "missing_before": sorted(missing),
+            "added": added,
+            "witnesses": witnesses,
+            "conditions": {g: [i for i, t in enumerate(hits, 1) if g in t] for g in patterns},
+        },
+    )
+
+
 class VerificationExecutor:
     """Keep the same benches and expectations across all repair rounds."""
 
@@ -142,19 +230,46 @@ class VerificationExecutor:
             self.benches.append(filename)
         self.directory = directory
 
+    def _record_quality(self, quality):
+        self.quality_file.write_text(json.dumps(quality, indent=2, ensure_ascii=False) + "\n")
+
     def prepare(self, model, task):
         inputs, outputs, clock = interface(self.spec, self.top)
         kind = select_reference(task, self.spec, inputs, outputs)
+        patterns = probes(kind, self.spec, inputs)
         feedback = ""
+        quality = {"reference": kind, "rejections": []}
+        self.quality_file = self.directory / "verification_quality.json"
         for attempt in range(2):
             try:
                 plan, stimuli = plan_tests(
-                    model, task, self.spec, inputs, outputs, clock, kind, feedback
+                    model, task, self.spec, inputs, outputs, clock, kind, feedback, list(patterns)
                 )
                 vectors = evaluate(kind, self.spec, stimuli, inputs, outputs)
+                if patterns:
+                    plan, vectors, checks = strengthen(
+                        kind, self.spec, inputs, outputs, plan, vectors, patterns
+                    )
                 bench = render(self.top, self.spec, plan, vectors)
+                if not patterns:
+                    witnesses = review_vectors(
+                        model, task, self.spec, plan, vectors, inputs, outputs
+                    )
+                    checks = {"witnesses": witnesses, "added": []}
+                quality.update(checks, status="ready", vectors=len(vectors.rows))
+                self.quality = quality
+                self._record_quality(quality)
+                self.emit(
+                    "verification_quality",
+                    oracle=kind,
+                    added=len(checks["added"]),
+                    witnesses=len(checks["witnesses"]),
+                )
                 break
             except ValueError as exc:
+                quality["rejections"].append(str(exc))
+                quality["status"] = "rejected"
+                self._record_quality(quality)
                 if attempt:
                     raise
                 feedback = str(exc)
@@ -180,8 +295,11 @@ class VerificationExecutor:
         cases = simulation_coverage(
             self.plan, self.vectors, (folder / f"{self.stage}.log").read_text()
         )
+        self.quality.update(status="simulated", round=folder.name)
+        self._record_quality(self.quality)
         netlist = json.loads((folder / "netlist.json").read_text())
         evidence = coverage(model, task, self.spec, source, cases, netlist, self.top)
+        evidence["witness_steps"] = self.quality["witnesses"]
         for path in (folder, self.directory):
             (path / "coverage.json").write_text(
                 json.dumps(evidence, indent=2, ensure_ascii=False) + "\n"
@@ -191,8 +309,8 @@ class VerificationExecutor:
 
 
 def simulation_coverage(plan, vectors, log):
-    passed = Counter(re.findall(r"^VECTOR_PASS (\d+) (\d+)$", log, re.MULTILINE))
-    expected = Counter((str(i), str(row.case)) for i, row in enumerate(vectors.rows, 1))
+    passed = re.findall(r"^VECTOR_PASS (\d+) (\d+)$", log, re.MULTILINE)
+    expected = [(str(i), str(row.case)) for i, row in enumerate(vectors.rows, 1)]
     if passed != expected:
         raise ValueError("Missing or unexpected automatic vector results")
     return {
