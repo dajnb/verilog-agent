@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import Field
 
 from .review import audit
-from .schema import Record
+from .schema import Record, source_quote
 
 
 class Requirement(Record):
@@ -46,33 +46,123 @@ class Projection(Record):
     questions: tuple[Question, ...]
 
 
-DECOMPOSE = """把硬件需求分解成独立的原子要求。每项 summary 用中文，evidence 逐字引用原文。
-覆盖每个子句，分别列出参数化、时钟数量和关系、各功能、验证要求。并列、斜杠项目分别拆开。
-仅提取实际存在的要求。保留否定和数值。每个子句至少对应一项。"""
+DECOMPOSE = """把硬件需求分解成不重复、可检查的约束。summary 用中文，evidence 逐字连续引用原文。
+覆盖接口、参数化、时钟关系、功能和验证要求。保留否定、条件、优先级和数值。
+条件和结果应在同一项。相同含义只提取一次。忽略标题、背景、行文引导和代码围栏。
+接口声明按完整端口或相关端口组提取，不单独提取模块声明片段、孤立信号名或标点。"""
 PROJECT = """将每个编号需求映射为结构化硬件约束。requirement 使用给定编号。
 每项必须有独立且具体的英文 snake_case name，value 保留实际约束（可使用参数表达式），
 evidence 必须从该编号的引文逐字摘录。多时钟信息放在 clock_domains，参数放在 parameters。
+ports 仅用于端口声明，parameters 仅用于参数定义。条件、输出值、状态转移和优先级归入 behavior。
 仅输出原文明确指定的值，禁止虚构接口名、协议、验证方法、同步策略。没有具体值时用布尔值 true。questions 仅列出尚需澄清的设计选择，每项附中文问题和可用默认值。
 FIFO 数据位宽、深度、反压协议、复位、统计位宽、几乎满和几乎空阈值、同步级数分别使用
 data_width, depth, protocol, reset, counter_width, almost_full_threshold,
 almost_empty_threshold, sync_stages。阈值按已用条目数表示。"""
 
 
+HEADER = re.compile(r"(?ms)^\s*module\s+\w+\s*(?:#\s*\(.*?\)\s*)?\(.*?\)\s*;")
+LABEL = re.compile(
+    r"module interface|behavioral clarifications|primary function|key control flow|"
+    r"control flow(?: / decision points)?|(?:important )?data processing(?: (?:and|/) signal interactions)?|"
+    r"(?:sample )?verilog code|instruction(?: to generate verilog code)?|"
+    r"模块接口|功能要求|验证要求|设计要求|行为说明|功能说明|概述|背景|overview|description",
+    re.IGNORECASE,
+)
+
+
+def auxiliary(text):
+    label = re.sub(r"^[#\s*\d.\-]+", "", text).rstrip("*:： ").strip()
+    if LABEL.fullmatch(label) or re.fullmatch(r"```\w*|\d+[.)]", text):
+        return True
+    if re.search(
+        r"\d|`|\b(must|shall|never|not|reset|when|if|always|clock)\b|必须|禁止|不得|复位|时钟|输入|输出",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    return bool(
+        re.match(
+            r"背景[：:]|background:|use this (?:sample as a reference|detailed description to generate)|"
+            r"(?:this|the) module (?:should perform|has) the following|"
+            r"by following these functional|(?:this|the) module .*?useful in applications\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def source_units(task):
+    # Keep module headers and wrapped English sentences intact, including original whitespace.
+    def prose(block):
+        for part in re.split(
+            r"[，。；、]+|(?<=[.!?])\s+|\n\s*\n|\n(?=\s*(?:[-*#]|```|\d+[.)]|[一-鿿]))"
+            r"|(?<=:)\n|(?<=```)\w*\n",
+            block,
+        ):
+            if part.strip():
+                yield part.strip()
+
+    start = 0
+    for header in HEADER.finditer(task):
+        yield from prose(task[start : header.start()])
+        yield header.group().strip()
+        start = header.end()
+    yield from prose(task[start:])
+
+
 def inventory(task, ask):
-    clauses = [s.strip() for s in re.split(r"[，。；、,;\n]+", task) if s.strip()]
-    if not clauses:
+    if not task.strip():
         raise ValueError("请输入硬件需求")
     result = ask(Inventory, DECOMPOSE, task=task)
-    items = [item for item in result.items if item.evidence in task and item.evidence.strip()]
+    clauses = list(source_units(task))
+    notes = [s for s in clauses if auxiliary(s)]
+    items = []
+    for item in result.items:
+        quote = source_quote(task, item.evidence.strip())
+        item = item.model_copy(update={"evidence": quote})
+        if not quote or quote not in task or item in items:
+            continue
+        if auxiliary(quote) or re.fullmatch(r"module\s+\w+\s*\(?", quote):
+            continue
+        if any(quote in note for note in notes) and not any(
+            quote in s for s in clauses if s not in notes
+        ):
+            continue
+        items.append(item)
     for clause in clauses:
-        if not any(clause in item.evidence or item.evidence in clause for item in items):
+        if clause not in notes and not any(
+            clause in item.evidence or item.evidence in clause for item in items
+        ):
             items.append(Requirement(summary=clause, evidence=clause))
-    return {i: item.model_dump() for i, item in enumerate(items, 1)}
+    if not items:
+        raise ValueError("未找到可检查的硬件需求")
+    return {i: item.model_dump() for i, item in enumerate(items, 1)}, notes
+
+
+def structural_path(path, value=None):
+    # A model can put output behavior under /ports or state updates under /parameters.
+    if (
+        path.startswith("/ports/")
+        and isinstance(value, str)
+        and re.fullmatch(
+            r"(?:input|output|inout)\s+(?:(?:wire|reg|logic|signed|unsigned)\s+)*"
+            r"(?:\[[\w\s:+*-]+\]\s*)?" + re.escape(path.split("/")[-1]),
+            value.strip(),
+        )
+    ):
+        return True
+    return bool(
+        re.fullmatch(
+            r"/module/(?:module_)?name|/ports/(?:port_list|module_ports|module_interface_(?:declaration|definition)"
+            r"|\w+_(?:direction|width|signedness))|/parameters/(?:\w+_)?(?:width|depth)(?:_default|_param|_name)?",
+            path,
+        )
+    )
 
 
 def plan(task, ask, emit):
     emit("original_task", task=task)
-    items = inventory(task, ask)
+    items, notes = inventory(task, ask)
     # Canonicalize clauses entirely described by independent evidence checks.
     checks = list(anchors(task))
 
@@ -111,12 +201,13 @@ def plan(task, ask, emit):
             if c.requirement not in requested or c.name in used:
                 continue
             quote = pending[c.requirement]["evidence"]
-            if not c.evidence.strip() or c.evidence not in quote or not str(c.value).strip():
+            evidence = source_quote(quote, c.evidence)
+            if not evidence.strip() or evidence not in quote or not str(c.value).strip():
                 continue
             mapping.setdefault(c.category, {})[c.name] = {
                 "value": c.value,
-                "evidence": c.evidence,
-                "source": "user" if str(c.value) in c.evidence else "inferred",
+                "evidence": evidence,
+                "source": "user" if str(c.value) in evidence else "inferred",
                 "requirement": c.requirement,
             }
             used.add(c.name)
@@ -142,12 +233,22 @@ def plan(task, ask, emit):
             questions[key] = {"key": key, "question": question, "default": default}
     for key in used:
         questions.pop(key, None)
+    structural_fields = {
+        f"/{group}/{key}"
+        for group, fields in mapping.items()
+        for key, fact in fields.items()
+        if structural_path(f"/{group}/{key}", fact["value"])
+    }
     for index, item in items.items():
         item["id"] = index
+        paths = item.get("paths", [])
+        structural = paths and structural_fields.issuperset(paths)
+        item["kind"] = "structural" if structural else "core"
     return {
         "schema_version": "3.0",
         "review": review,
         "task": task,
+        "auxiliary": notes,
         "requirements": list(items.values()),
         "coverage": {
             "total": len(items),
@@ -270,12 +371,20 @@ def resolve(document, answers):
         ):
             raise ValueError("几乎空阈值应小于几乎满阈值")
     remaining = [q["key"] for q in document["questions"] if q["key"] not in answers]
+    review = document.get("review", {})
+    blockers = []
+    if missing := document["coverage"]["missing"]:
+        blockers.append(f"Unmapped requirements: {missing}")
+    if unresolved := review.get("unresolved"):
+        blockers.append(f"Unresolved review: {[c['path'] for c in unresolved]}")
     return {
         **document,
+        "blockers": blockers,
+        "warnings": review.get("warnings", []),
         "decisions": choices,
         "unanswered": remaining,
         "status": "incomplete"
-        if document["coverage"]["missing"] or document.get("review", {}).get("unresolved")
+        if blockers
         else "with_defaults"
         if remaining
         else "resolved",

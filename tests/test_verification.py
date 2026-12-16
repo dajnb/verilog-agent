@@ -25,6 +25,7 @@ from verilog_agent.verification_planner import (
     VerificationPlan,
     Witness,
     check_plan,
+    plan_tests,
 )
 
 PLAN = VerificationPlan(
@@ -221,6 +222,27 @@ def test_review_only_ids_are_not_counted_as_simulation():
     checked = check_plan(overlapping, {1, 2})
     assert len(checked.cases) == 1 and checked.cases[0].ids == (1,)
     assert checked.review_only == (2,)
+
+
+def test_missing_structural_id_requires_review_but_core_still_blocks():
+    spec = design()
+    item = spec.requirements["requirements"][1]
+
+    class OmitPort:
+        def ask(self, *args, **kwargs):
+            return Suite(cases=PLAN.cases, review_only=(), rows=VECTORS.rows)
+
+    args = (OmitPort(), "extend", spec, {"x": 8}, {"y": 16}, None, "model", "", [])
+    item["kind"] = "core"
+    with pytest.raises(ValueError, match="missing"):
+        plan_tests(*args)
+    item["kind"] = "structural"
+    plan, _, deferred = plan_tests(*args)
+    assert plan.review_only == (2,) and deferred == [2]
+    model = Model()
+    model.trace = Trace(bindings=(Binding(id=1, lines=(1,)),))
+    report = coverage(model, "extend", spec, "assign y=x;", {1: [1], 2: []}, {}, "extend8")
+    assert report["missing"] == [2] and report["simulated_ids"] == [1]
 
 
 def test_signed_widening_calculated_before_simulation():

@@ -188,6 +188,10 @@ def extract(
                 raise ValueError("answers must be a JSON object")
             values.update(supplied)
         result = resolve(document, values)
+        for message in result["blockers"]:
+            typer.echo(message)
+        for warning in result["warnings"]:
+            typer.echo(f"warning {warning['path']} {warning['warning']}")
         for q in result["questions"]:
             key = q["key"]
             if key not in values:

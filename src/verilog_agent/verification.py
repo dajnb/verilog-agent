@@ -242,7 +242,7 @@ class VerificationExecutor:
         self.quality_file = self.directory / "verification_quality.json"
         for attempt in range(2):
             try:
-                plan, stimuli = plan_tests(
+                plan, stimuli, deferred = plan_tests(
                     model, task, self.spec, inputs, outputs, clock, kind, feedback, list(patterns)
                 )
                 vectors = evaluate(kind, self.spec, stimuli, inputs, outputs)
@@ -256,6 +256,9 @@ class VerificationExecutor:
                         model, task, self.spec, plan, vectors, inputs, outputs
                     )
                     checks = {"witnesses": witnesses, "added": []}
+                if deferred:
+                    quality["deferred_to_review"] = deferred
+                    self.emit("structural_review", ids=deferred)
                 quality.update(checks, status="ready", vectors=len(vectors.rows))
                 self.quality = quality
                 self._record_quality(quality)

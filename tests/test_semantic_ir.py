@@ -102,3 +102,11 @@ def test_unsigned_default_is_not_explicit():
     data["ports"][0]["signedness"]["value"] = "unsigned"
     ir = SemanticIR.model_validate_json(json.dumps(data))
     assert [i.rule for i in validate(ir, task)] == ["DECL_SIGN"]
+
+
+def test_wrapped_evidence_is_restored_without_accepting_edits_to_text():
+    task = TASK.replace("combinational constant", "combinational\n  constant")
+    ir = extract(task, lambda *a, **kw: sample(), lambda *a, **kw: None)
+    assert ir.function.evidence == task
+    assert not validate(ir, task)
+    assert any(i.rule == "EVIDENCE" for i in validate(ir, task.replace("constant", "adder")))

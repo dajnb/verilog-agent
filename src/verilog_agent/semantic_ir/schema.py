@@ -1,9 +1,19 @@
+import re
 from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
 T = TypeVar("T")
 Sign = Literal["signed", "unsigned"]
+
+
+def source_quote(text: str, quote: str) -> str:
+    """Recover the original span only when tokens match across whitespace."""
+    if quote in text or not quote.strip():
+        return quote
+    pattern = r"\s+".join(re.escape(token) for token in quote.split())
+    match = re.search(pattern, text)
+    return match[0] if match else quote
 
 
 class Record(BaseModel):

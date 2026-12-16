@@ -89,8 +89,10 @@ class LanguageModel:
             }
             requirements = resolve(self.requirements, answers)
         emit("requirements", document=requirements)
+        if requirements["warnings"]:
+            emit("requirement_warnings", count=len(requirements["warnings"]), file="requirements.json")
         if requirements["status"] == "incomplete":
-            raise ValueError("Unmapped requirements, inspect requirements.json")
+            raise ValueError(" | ".join(requirements["blockers"]) + ", inspect requirements.json")
         spec = Spec.from_ir(extract(task, self.ask, emit))
         return spec.model_copy(update={"requirements": requirements})
 

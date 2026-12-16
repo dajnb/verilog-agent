@@ -2,8 +2,8 @@ import json
 
 from pydantic import ValidationError
 
-from .schema import Corrections, SemanticIR
-from .validator import validate
+from .schema import Corrections, SemanticIR, source_quote
+from .validator import facts, validate
 
 PROMPT = """Extract one RTL specification. Every fact needs value, status, evidence.
 Explicit facts require a short verbatim quote from task (including original whitespace).
@@ -42,6 +42,18 @@ def apply_edits(ir, issues, response):
     return SemanticIR.model_validate_json(json.dumps(data))
 
 
+def restore_quotes(ir, task):
+    data = ir.model_dump(mode="json")
+    for path, fact in facts(ir):
+        if not fact.evidence or fact.evidence in task:
+            continue
+        node = data
+        for key in path.strip("/").split("/"):
+            node = node[int(key)] if isinstance(node, list) else node[key]
+        node["evidence"] = source_quote(task, fact.evidence)
+    return SemanticIR.model_validate_json(json.dumps(data))
+
+
 def extract(task, ask, emit):
     ir = None
     issues = []
@@ -67,6 +79,7 @@ def extract(task, ask, emit):
             if ir is not None:
                 feedback.extend(issue.model_dump() for issue in issues if issue.severity == "error")
             continue
+        ir = restore_quotes(ir, task)
         issues = validate(ir, task)
         emit("ir_validation", attempt=attempt, issues=[i.model_dump() for i in issues])
         feedback = [i.model_dump() for i in issues if i.severity == "error"]

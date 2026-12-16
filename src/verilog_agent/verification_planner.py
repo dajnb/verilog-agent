@@ -51,7 +51,9 @@ def check_plan(plan, ids):
 
 def plan_tests(model, task, spec, inputs, outputs, clock, reference, feedback, goals):
     doc = spec.requirements or {}
-    requirements = [(item["id"], item["summary"]) for item in doc.get("requirements", [])]
+    items = doc.get("requirements", [])
+    requirements = [(item["id"], item["summary"]) for item in items]
+    structural = {r["id"] for r in items if r.get("kind") == "structural"}
     if not requirements:
         raise ValueError("Automatic tests require atomic requirement IDs")
     oracle = (
@@ -67,6 +69,7 @@ def plan_tests(model, task, spec, inputs, outputs, clock, reference, feedback, g
         Suite,
         "Plan a compact black-box test suite and its stimulus together. Put structural "
         "requirements in review_only, observable goals in cases. Cover every supplied ID. "
+        "Use the structural_ids as a guide. Group related IDs under one case when applicable. "
         "Include reset, hold, boundaries and overflow when applicable. Return 2-32 distinct "
         "test steps in one continuous sequence. Each row.case is the 1-based INDEX into "
         "cases, never a requirement ID. Exercise every case. Use all inputs except the clock "
@@ -76,6 +79,7 @@ def plan_tests(model, task, spec, inputs, outputs, clock, reference, feedback, g
         task=task,
         goals=goals,
         requirements=requirements,
+        structural_ids=sorted(structural),
         decisions=doc.get("decisions", {}),
         inputs=list(inputs.items()),
         outputs=list(outputs.items()),
@@ -83,10 +87,14 @@ def plan_tests(model, task, spec, inputs, outputs, clock, reference, feedback, g
         timing=spec.ir.timing.model_dump(),
         feedback=feedback,
     )
+    assigned = set(suite.review_only).union(*(case.ids for case in suite.cases))
+    deferred = sorted(structural - assigned)
+    if deferred:
+        suite = suite.model_copy(update={"review_only": (*suite.review_only, *deferred)})
     plan = check_plan(suite, {i for i, _ in requirements})
     if len(plan.cases) != len(suite.cases):
         raise ValueError("Remove cases containing only review_only IDs and renumber rows")
-    return plan, Vectors(rows=suite.rows)
+    return plan, Vectors(rows=suite.rows), deferred
 
 
 class Witness(Record):
