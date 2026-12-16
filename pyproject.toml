@@ -22,4 +22,4 @@ dev = ["pytest>=8,<10"]
 verilog-agent = "verilog_agent.cli:app"
 
 [tool.setuptools.package-data]
-verilog_agent = ["examples/*.v", "examples/*.txt"]
+verilog_agent = ["examples/*.v", "examples/*.txt", "knowledge/*.jsonl"]

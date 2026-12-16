@@ -1,6 +1,7 @@
 """LangGraph workflow for the first RTL candidate."""
 
 import json
+import os
 import re
 from graphlib import TopologicalSorter
 from typing import TypedDict
@@ -11,6 +12,7 @@ from pydantic import Field
 from .models import Spec
 from .prompts import render as prompt_for
 from .routing import Decision, decide
+from .rtl_rag import search
 from .semantic_ir.schema import Record
 
 
@@ -103,6 +105,31 @@ def context(state, budget=24000):
     return data
 
 
+def with_references(state, block, budget=24000):
+    """Keep retrieved examples local to the generation call for this module."""
+    data = state["context"].copy()
+    if os.getenv("VERILOG_AGENT_RAG", "1") == "0":
+        return data
+    spec = state["spec"]
+    if len(state["plan"].blocks) == 1:
+        pieces = [
+            state["task"], spec.function, block.responsibility,
+            state["plan"].datapath, state["plan"].control_and_timing,
+            *(summary for _, summary in data["requirements"]),
+        ]
+    else:
+        pieces = [block.name, block.responsibility, block.interface]
+    query = "\n".join(dict.fromkeys(pieces))
+    refs = []
+    for hit in search(query, spec):
+        trial = {**data, "rtl_references": [*refs, hit]}
+        if len(json.dumps(trial, ensure_ascii=False).encode()) <= budget:
+            refs.append(hit)
+    if refs:
+        data["rtl_references"] = refs
+    return data
+
+
 def audit_code(model, context_data, files, emit):
     data = {k: v for k, v in context_data.items() if k != "hints"}
     result = model.ask(
@@ -172,11 +199,17 @@ def workflow(model, emit):
         files = {}
         headers = {}
         for block in state["plan"].blocks:
+            inputs = with_references(state, block)
+            emit(
+                "rtl_rag",
+                module=block.name,
+                selected=[(r["id"], r["score"]) for r in inputs.get("rtl_references", [])],
+            )
             for attempt in range(2):
                 result = model.ask(
                     Generated,
                     prompt_for("Generated", target=block.name, retry=bool(attempt)),
-                    context=state["context"],
+                    context=inputs,
                     target=block.name,
                     repair_feedback=state.get("repair_feedback"),
                     dependency_interfaces={dep: headers[dep] for dep in block.dependencies},

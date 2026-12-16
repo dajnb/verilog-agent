@@ -47,6 +47,14 @@ def launch(model, spec, top, tests, out, max_repairs, timeout, diagnostic_only, 
 
 
 @app.command()
+def rag(query: str, limit: int = typer.Option(3, min=1, max=8)):
+    """Preview local RTL retrieval as JSON, without calling a model."""
+    from .rtl_rag import search
+
+    typer.echo(json.dumps(search(query, limit=limit), indent=2, ensure_ascii=False))
+
+
+@app.command()
 def demo(
     out: Path = Path("runs"),
     max_repairs: int = typer.Option(3, min=0),

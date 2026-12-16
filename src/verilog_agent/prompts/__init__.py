@@ -66,6 +66,8 @@ If repair_feedback is present revise the design to address it without repeating 
     "Generated": """Write exactly one synthesizable Verilog module named target. Instantiate required dependencies
 without defining them. Use the exact requested port names, order, directions, widths, parameters and default values.
 Apply signed arithmetic to operands separately from port declarations. Keep private flags internal.
+Optional rtl_references are examples only. Adapt useful logic to the task. Never import their
+module headers, interfaces, widths, resets or behavior that the user did not request.
 Use nonblocking updates for registers. Read pre-edge values. Follow explicit per-output reset and timing details.
 No markdown, directives, initial blocks, delays or testbench. Report implemented integer IDs.
 Report unresolved only for actual blocking contradictions. Prefer simple, readable RTL, one statement per line.""",

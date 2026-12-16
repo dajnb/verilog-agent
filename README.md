@@ -28,6 +28,34 @@ docker run --rm --network none verilog-agent demo
 
 默认容器退出后会删除轨迹。需要保存时，先创建可写的 runs 目录，再使用 `docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD/runs:/app/runs" verilog-agent demo`。若构建环境使用私有 CA，可给 build 加上 `--secret id=ca,src=/etc/ssl/certs/ca-certificates.crt`。
 
+## 本地 RTL 知识库与 RAG
+
+安装后可以离线预览检索，命令直接输出命中 ID、分数、匹配词、说明和 RTL。无需 API 密钥、向量服务或模型下载。
+
+```bash
+verilog-agent rag "异步低有效复位的可装载递增计数器" --limit 1
+verilog-agent rag "8N1 UART 带 FIFO 波特率分频" --limit 3
+```
+
+第一个查询应返回 `counter.load_up.al`。ID 末尾的 `sl/sh/al/ah` 分别表示同步低、同步高、异步低、异步高复位。未指定时按库中顺序选取首个兼容版本，默认同步低有效，仅作参考。第一版只收录上升沿时序逻辑。明确的组合逻辑、无复位或下降沿时钟等不适配需求会跳过检索。文本规则可能漏识别复杂表述。
+
+**数据来源**　[ScaleBench 固定版本清单](https://github.com/hkust-zhiyao/CorrectRTL/blob/83667827dd84b8b08a603dbc53d94ac2953b4779/ScaleBench/data/manifest.csv) 提供 `is_sequential`。本项目根据 152 个时序题名人工归纳 [20 个主主题](knowledge/topic_map.csv)，每题仅列一个主主题，附[上游许可](benchmarks/scalebench15/LICENSE)。[125 种独立编写的逻辑模式](knowledge/patterns.py) 各生成四个复位版本，共 [500 条记录](src/verilog_agent/knowledge/rtl.jsonl)。每条带可单独编译的示例模块，便于检查。未收录测试题的参考实现、题面或官方评分脚本。运行时不会根据题号查找答案。
+
+**生成路径**　`run` 和 `batch` 在 LangGraph 的生成节点默认调用[本地检索](src/verilog_agent/rtl_rag.py)。单模块查询合并原文、需求摘要、功能和设计计划，多模块按当前目标模块职责查询。中英文标签与描述按逻辑模式建索引，使用 BM25Plus、IDF 加权标签余弦和主题匹配打分，结合 Semantic IR 中的时钟、复位和运算符号筛选。此版使用稀疏词项向量。分数用于同一次查询内排序，不代表正确概率。
+
+每个模式最多取一个版本，兼顾多个主题，每次生成最多附加三条 `rtl_references`。保留 24,000 字节上下文上限，空间不足时整条舍弃。示例只参与生成，审查与测试继续使用原需求。可在 `events.jsonl` 的 `rtl_rag` 事件查看实际选中的 ID 和分数。设置环境变量 `VERILOG_AGENT_RAG=0` 可关闭该注入，原有五条提示检索与静态 few-shot 开关独立。离线 `demo` 仍展示原先的修复流程。
+
+在仓库根目录可重建、检查和评估知识库。
+
+```bash
+python knowledge/build.py
+python knowledge/check.py
+python knowledge/evaluate.py
+pytest -q tests/test_rtl_rag.py
+```
+
+`check.py` 对整库运行 Icarus 编译与 Yosys 综合检查。计数器四种复位另有行为仿真，其他模式未做逐条功能证明。开发集以 152 个题名为查询，按人工主主题统计，首条命中 135 题，前三条命中 145 题，其中 1 题无返回。题名参与主题设计，该指标仅用于回归，不能推算 RTL 生成通过率或独立泛化能力。
+
 ## 演示时看什么
 
 `demo` 使用确定性的模型替身和预置错误 RTL，真实运行 BM25Plus、Icarus Verilog 和 Yosys。无需模型密钥。
