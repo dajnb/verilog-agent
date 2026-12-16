@@ -203,6 +203,7 @@ def workflow(model, emit):
             emit(
                 "rtl_rag",
                 module=block.name,
+                backend=inputs["rtl_references"][0]["backend"] if "rtl_references" in inputs else None,
                 selected=[(r["id"], r["score"]) for r in inputs.get("rtl_references", [])],
             )
             for attempt in range(2):

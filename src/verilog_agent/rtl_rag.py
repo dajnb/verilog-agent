@@ -1,7 +1,9 @@
 """Offline, bilingual RTL retrieval. Index behavior once, then choose a reset variant."""
 
 import json
+import os
 import re
+import warnings
 from collections import defaultdict
 from functools import lru_cache
 from math import sqrt
@@ -9,6 +11,7 @@ from pathlib import Path
 
 from rank_bm25 import BM25Plus
 
+from .dense_rag import retrieve
 from .models import Spec
 
 LIBRARY = Path(__file__).with_name("knowledge") / "rtl.jsonl"
@@ -122,9 +125,14 @@ def constraints(text, spec):
     return result
 
 
-def search(query: str, spec: Spec | None = None, limit: int = 3):
+def search(
+    query: str, spec: Spec | None = None, limit: int = 3, *, mode: str | None = None
+):
     """Rank distinct behaviors by BM25, IDF-weighted tag cosine and topic evidence."""
-    if limit <= 0 or (spec and spec.timing == "combinational"):
+    mode = mode or os.getenv("VERILOG_AGENT_RAG_MODE", "auto")
+    if mode not in {"auto", "sparse", "dense", "hybrid"}:
+        raise ValueError("Expected auto, sparse, dense or hybrid")
+    if not query.strip() or limit <= 0 or (spec and spec.timing == "combinational"):
         return []
     if re.search(
         r"无复位|无需复位|纯组合|\b(?:no|without) (?:a )?reset\b(?! on )|purely combinational",
@@ -138,7 +146,7 @@ def search(query: str, spec: Spec | None = None, limit: int = 3):
     words = terms(query, lexicon)
     topics = {k for k, v in aliases.items() if words & v}
     tokens = sorted((words | topics) & bm25.idf.keys())
-    if not tokens:
+    if not tokens and mode == "sparse":
         return []
     scores = bm25.get_scores(tokens)
     peak = max(scores) or 1
@@ -148,7 +156,8 @@ def search(query: str, spec: Spec | None = None, limit: int = 3):
         return sqrt(sum(weights[w] ** 2 for w in sorted(items))) or 1
 
     query_norm = norm(tokens)
-    hits = []
+    candidates = {}
+    sparse = {}
     preferred = {
         "register": "enabled",
         "fifo": "occupancy",
@@ -163,13 +172,12 @@ def search(query: str, spec: Spec | None = None, limit: int = 3):
         sign = "signed" if words & {"signed", "有符号"} else None
         if words & {"unsigned", "无符号"}:
             sign = "unsigned" if sign is None else None
+    offset = 0
     for group, tags, raw in zip(groups, labels, scores):
+        start = offset
+        offset += len(group)
         topic = group[0]["topic"]
         shared = words & tags
-        if topic not in topics and (
-            not shared or max(weights[w] for w in shared) < 3.5
-        ):
-            continue
         if sign == "unsigned" and "signed" in tags:
             continue
         if sign == "signed" and "unsigned" in tags:
@@ -179,26 +187,66 @@ def search(query: str, spec: Spec | None = None, limit: int = 3):
         )
         if not row:
             continue
+        point_id = start + group.index(row)
+        candidates[point_id] = (row, sorted(shared | (words & aliases[topic])))
+        if topic not in topics and (
+            not shared or max(weights[w] for w in shared) < 3.5
+        ):
+            continue
         cosine = sum(weights[w] ** 2 for w in sorted(shared)) / (
             query_norm * norm(tags)
         )
         score = 0.45 * raw / peak + 0.30 * cosine + 0.25 * (topic in topics)
         if topic in topics and preferred.get(topic) == row["pattern"]:
             score += (0.60 if broad else 0.10) * (1 - score)
-        if score < 0.28:
+        if score >= 0.28:
+            sparse[point_id] = round(float(score), 4)
+
+    if not candidates:
+        return []
+    dense = None
+    if mode != "sparse":
+        try:
+            dense = retrieve(query, groups, candidates, strict=mode != "auto")
+        except (RuntimeError, OSError, ValueError) as exc:
+            if mode != "auto":
+                raise
+            warnings.warn(
+                f"Using sparse RTL retrieval: {exc}", RuntimeWarning, stacklevel=2
+            )
+    backend = "sparse" if dense is None else ("dense" if mode == "dense" else "hybrid")
+    hits = []
+    for key, (row, matched) in candidates.items():
+        lexical = sparse.get(key, 0.0)
+        semantic = (dense or {}).get(key)
+        if backend == "dense":
+            if semantic is None:
+                continue
+            score = semantic
+        elif backend == "hybrid":
+            # Keep the lexical ranking stable on exact matches. Allow semantic-only recall.
+            if not lexical and (semantic is None or semantic < 0.50):
+                continue
+            score = 0.65 * lexical + 0.35 * (semantic or 0.0)
+        elif lexical:
+            score = lexical
+        else:
             continue
         hits.append(
             {
                 "id": row["id"],
-                "score": round(float(score), 4),
-                "matched": sorted(shared | (words & aliases[topic])),
+                "score": round(score, 4),
+                "matched": matched,
+                "backend": backend,
+                "sparse_score": lexical,
+                "dense_score": round(semantic, 4) if semantic is not None else None,
                 "description": row["description"],
                 "rtl": row["rtl"],
             }
         )
     ranked = sorted(hits, key=lambda h: -h["score"])
     # Reserve room for a second function (e.g. FIFO buffering in a UART).
-    if limit > 1 and ranked:
+    if backend != "dense" and limit > 1 and ranked:
         first = ranked[0]["id"].split(".")[0]
         for i, hit in enumerate(ranked[1:], 1):
             other = hit["id"].split(".")[0]

@@ -47,11 +47,36 @@ def launch(model, spec, top, tests, out, max_repairs, timeout, diagnostic_only, 
 
 
 @app.command()
-def rag(query: str, limit: int = typer.Option(3, min=1, max=8)):
-    """Preview local RTL retrieval as JSON, without calling a model."""
+def rag_init(offline: bool = False):
+    """Verify or download BGE-M3 and initialize the local Qdrant collection."""
+    from .dense_rag import initialize
+    from .rtl_rag import index
+
+    try:
+        result = initialize(index()[0], offline=offline)
+    except (RuntimeError, OSError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+@app.command()
+def rag(
+    query: str,
+    limit: int = typer.Option(3, min=1, max=8),
+    mode: str = typer.Option(
+        "auto", envvar="VERILOG_AGENT_RAG_MODE", help="auto, sparse, dense, hybrid"
+    ),
+):
+    """Preview offline retrieval without calling a generation API."""
     from .rtl_rag import search
 
-    typer.echo(json.dumps(search(query, limit=limit), indent=2, ensure_ascii=False))
+    try:
+        hits = search(query, limit=limit, mode=mode)
+    except (RuntimeError, OSError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(hits, indent=2, ensure_ascii=False))
 
 
 @app.command()

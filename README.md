@@ -30,31 +30,52 @@ docker run --rm --network none verilog-agent demo
 
 ## 本地 RTL 知识库与 RAG
 
-安装后可以离线预览检索，命令直接输出命中 ID、分数、匹配词、说明和 RTL。无需 API 密钥、向量服务或模型下载。
+基础安装可直接使用稀疏检索。要启用 [BGE-M3](https://huggingface.co/BAAI/bge-m3/tree/5617a9f61b028005a4858fdac845db406aefb181/onnx) 与 Qdrant Local，请从项目根目录运行以下命令。
 
 ```bash
-verilog-agent rag "异步低有效复位的可装载递增计数器" --limit 1
+python -m pip install -e '.[rag]'
+verilog-agent rag-init
+verilog-agent rag "异步低有效复位的可装载递增计数器" --mode hybrid --limit 1
 verilog-agent rag "8N1 UART 带 FIFO 波特率分频" --limit 3
 ```
+
+首次初始化下载约 2.28 GB 的官方 ONNX 文件到 `models/bge-m3/`，逐个校验 SHA-256。CPU 编码器每批处理 8 条文本，每条最多 512 个 token。125 种逻辑模式各编码一次，四个复位变体共享行为向量。Qdrant 在 `data/qdrant/` 持久化 500 个点，每个点包含 1024 维向量和对应的元数据。BM25Plus 索引在进程内重建。模型和数据库目录已由 Git 忽略。
+
+- 设定 `VERILOG_AGENT_RAG_HOME` 可统一指定模型与数据库的根目录，默认使用当前工作目录。
+- 重复运行 `verilog-agent rag-init --offline` 可仅使用本地文件验证、复用或重建索引。更新 JSONL 后请重新运行此命令。知识内容或模型版本变化时会创建新集合，保留旧集合。
+- `rag`、`run`、`batch` 的检索阶段不访问网络。生成模型仍按原配置调用。Qdrant Local 使用本地文件锁，多进程同时查询可能发生锁冲突。
+- `VERILOG_AGENT_RAG_MODE` 控制检索模式。`rag` 也接受 `--mode`。默认 `auto` 在建库后使用混合检索，未初始化时使用稀疏检索。显式 `hybrid` 或 `dense` 要求本地索引可用。`sparse` 不加载模型。
 
 第一个查询应返回 `counter.load_up.al`。ID 末尾的 `sl/sh/al/ah` 分别表示同步低、同步高、异步低、异步高复位。未指定时按库中顺序选取首个兼容版本，默认同步低有效，仅作参考。第一版只收录上升沿时序逻辑。明确的组合逻辑、无复位或下降沿时钟等不适配需求会跳过检索。文本规则可能漏识别复杂表述。
 
 **数据来源**　[ScaleBench 固定版本清单](https://github.com/hkust-zhiyao/CorrectRTL/blob/83667827dd84b8b08a603dbc53d94ac2953b4779/ScaleBench/data/manifest.csv) 提供 `is_sequential`。本项目根据 152 个时序题名人工归纳 [20 个主主题](knowledge/topic_map.csv)，每题仅列一个主主题，附[上游许可](benchmarks/scalebench15/LICENSE)。[125 种独立编写的逻辑模式](knowledge/patterns.py) 各生成四个复位版本，共 [500 条记录](src/verilog_agent/knowledge/rtl.jsonl)。每条带可单独编译的示例模块，便于检查。未收录测试题的参考实现、题面或官方评分脚本。运行时不会根据题号查找答案。
 
-**生成路径**　`run` 和 `batch` 在 LangGraph 的生成节点默认调用[本地检索](src/verilog_agent/rtl_rag.py)。单模块查询合并原文、需求摘要、功能和设计计划，多模块按当前目标模块职责查询。中英文标签与描述按逻辑模式建索引，使用 BM25Plus、IDF 加权标签余弦和主题匹配打分，结合 Semantic IR 中的时钟、复位和运算符号筛选。此版使用稀疏词项向量。分数用于同一次查询内排序，不代表正确概率。
+**生成路径**　`run` 和 `batch` 在 LangGraph 的生成节点默认调用[本地检索](src/verilog_agent/rtl_rag.py)。单模块查询合并原文、需求摘要、功能和设计计划，多模块按当前目标模块职责查询。中英文标签与描述按逻辑模式建索引，使用 BM25Plus、IDF 加权标签余弦和主题匹配打分，结合 Semantic IR 中的时钟、复位和运算符号筛选。[向量检索](src/verilog_agent/dense_rag.py) 在相同的兼容候选集上按余弦相似度取前十。混合分数由 65% 稀疏分数和 35% 向量分数组成，缺失分量按零计。仅向量召回的结果要求余弦相似度至少 0.50。分数用于同一次查询内排序，不代表正确概率。
 
-每个模式最多取一个版本，兼顾多个主题，每次生成最多附加三条 `rtl_references`。保留 24,000 字节上下文上限，空间不足时整条舍弃。示例只参与生成，审查与测试继续使用原需求。可在 `events.jsonl` 的 `rtl_rag` 事件查看实际选中的 ID 和分数。设置环境变量 `VERILOG_AGENT_RAG=0` 可关闭该注入，原有五条提示检索与静态 few-shot 开关独立。离线 `demo` 仍展示原先的修复流程。
+每个模式最多取一个版本，兼顾多个主题，每次生成最多附加三条 `rtl_references`。保留 24,000 字节上下文上限，空间不足时整条舍弃。示例只参与生成，审查与测试继续使用原需求。可在 `events.jsonl` 的 `rtl_rag` 事件查看检索模式、实际选中的 ID 和分数。设置环境变量 `VERILOG_AGENT_RAG=0` 可关闭该注入，原有五条提示检索与静态 few-shot 开关独立。离线 `demo` 仍展示原先的修复流程。
 
 在仓库根目录可重建、检查和评估知识库。
 
 ```bash
 python knowledge/build.py
 python knowledge/check.py
-python knowledge/evaluate.py
-pytest -q tests/test_rtl_rag.py
+VERILOG_AGENT_RAG_MODE=sparse python knowledge/evaluate.py
+VERILOG_AGENT_RAG_MODE=dense python knowledge/evaluate.py
+VERILOG_AGENT_RAG_MODE=hybrid python knowledge/evaluate.py
+pytest -q tests/test_rtl_rag.py tests/test_dense_rag.py
 ```
 
-`check.py` 对整库运行 Icarus 编译与 Yosys 综合检查。计数器四种复位另有行为仿真，其他模式未做逐条功能证明。开发集以 152 个题名为查询，按人工主主题统计，首条命中 135 题，前三条命中 145 题，其中 1 题无返回。题名参与主题设计，该指标仅用于回归，不能推算 RTL 生成通过率或独立泛化能力。
+`check.py` 对整库运行 Icarus 编译与 Yosys 综合检查。计数器四种复位另有行为仿真，其他模式未做逐条功能证明。
+
+使用 152 个开发题名作为查询，按人工主主题统计。题名参与了主题设计。此结果用于检索回归，不能推算 RTL 生成通过率或独立泛化能力。
+
+| 检索模式 | 首条命中 | 前三条命中 | 无结果 |
+|---|---:|---:|---:|
+| sparse | 135 | 145 | 1 |
+| dense | 119 | 137 | 0 |
+| hybrid | 138 | 146 | 1 |
+
+例如，查询“周期性产生一个单拍有效的信号”时，稀疏检索未找到匹配词，混合检索通过向量召回了 `timer.period.sl`。向量相似度也可能导致误召回，仍需根据原始需求判断示例是否适用。
 
 ## 演示时看什么
 

@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
+rag = ["qdrant-client>=1.13,<2", "onnxruntime>=1.20,<2", "tokenizers>=0.21,<1"]
 
 [project.scripts]
 verilog-agent = "verilog_agent.cli:app"
