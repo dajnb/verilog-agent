@@ -3,7 +3,8 @@
 import json
 import re
 
-from .eda import check_interface, verify
+from .eda import check_interface, simulate, verify
+from .models import Diagnostic
 from .prompts import render as prompt_for
 from .reference_model import evaluate, observed, probes, select_reference
 from .semantic_ir.schema import Record
@@ -12,6 +13,7 @@ from .verification_planner import (
     Vector,
     Vectors,
     VerificationPlan,
+    plan_cycles,
     plan_tests,
     review_vectors,
 )
@@ -218,6 +220,60 @@ def strengthen(kind, spec, inputs, outputs, plan, vectors, patterns):
     )
 
 
+def startup_checks(top, spec, inputs, outputs, machines):
+    """Run each first edge in a fresh simulation, including the input polarities omitted by a plan."""
+    timing = spec.ir.timing
+    reset = timing.reset.value
+    if reset is None:
+        return []
+    if reset not in inputs or inputs[reset] != 1 or not timing.active_level.value:
+        raise ValueError("Reset needs a scalar port and known polarity")
+    active = int(timing.edge.value == "posedge")
+    asserted = int(timing.active_level.value == "high")
+    probes = []
+    for extreme in (0, 1):
+        values = tuple(
+            asserted if name == reset else extreme * ((1 << w) - 1) for name, w in inputs.items()
+        )
+        if probes and probes[0]["inputs"] == values:
+            continue
+        a, b = (next(machine.trace([values])) for machine in machines)
+        if a != b:
+            raise ValueError(f"Cycle models disagree at startup probe {extreme}")
+        lines = ["module tb;", "  reg clk;"]
+        ports = [f".{timing.clock.value}(clk)"]
+        init = []
+        for i, ((name, width), value) in enumerate(zip(inputs.items(), values)):
+            lines.append(f"  reg [{width - 1}:0] i{i};")
+            ports.append(f".{name}(i{i})")
+            init.append(f"    i{i} = {literal(width, value)};")
+        checks = []
+        for i, ((name, width), value) in enumerate(zip(outputs.items(), a)):
+            lines.append(f"  wire [{width - 1}:0] o{i};")
+            ports.append(f".{name}(o{i})")
+            checks.append(f"""    if (^o{i} === 1'bx) $fatal(1, "STARTUP_UNKNOWN {name}");""")
+            if value is not None:
+                checks.append(
+                    f"""    if (o{i} !== {literal(width, value)}) $fatal(1, "STARTUP_MISMATCH {name} expected={value} actual=%h", o{i});"""
+                )
+        lines.extend(
+            [
+                f"  {top} dut({', '.join(ports)});",
+                "  initial begin",
+                f"    clk = {1 - active};",
+                *init,
+                f"    #1; clk = {active}; #1;",
+                *checks,
+                '    $display("TEST_PASS");',
+                "    $finish;",
+                "  end",
+                "endmodule",
+            ]
+        )
+        probes.append({"inputs": values, "expected": a, "bench": "\n".join(lines) + "\n"})
+    return probes
+
+
 class VerificationExecutor:
     """Keep the same benches and expectations across all repair rounds."""
 
@@ -225,6 +281,8 @@ class VerificationExecutor:
         self.top, self.spec = top, spec
         self.timeout, self.emit = timeout, emit
         self.benches = []
+        self.startup = []
+        self.cycle_based = False
         for index, test in enumerate(tests):
             filename = f"tb{index}.v"
             (directory / filename).write_bytes(test.read_bytes())
@@ -237,26 +295,52 @@ class VerificationExecutor:
     def prepare(self, model, task):
         inputs, outputs, clock = interface(self.spec, self.top)
         kind = select_reference(task, self.spec, inputs, outputs)
+        self.cycle_based = bool(clock and kind == "model")
         patterns = probes(kind, self.spec, inputs)
+        if self.cycle_based:
+            kind = "cycle_models"
         feedback = ""
         quality = {"reference": kind, "rejections": []}
         self.quality_file = self.directory / "verification_quality.json"
         for attempt in range(2):
             try:
-                plan, stimuli, deferred = plan_tests(
-                    model, task, self.spec, inputs, outputs, clock, kind, feedback, list(patterns)
-                )
-                vectors = evaluate(kind, self.spec, stimuli, inputs, outputs)
-                if patterns:
-                    plan, vectors, checks = strengthen(
-                        kind, self.spec, inputs, outputs, plan, vectors, patterns
+                if self.cycle_based:
+                    plan, vectors, deferred, checks, equations, machines = plan_cycles(
+                        model, task, self.spec, inputs, outputs, feedback
                     )
-                bench = render(self.top, self.spec, plan, vectors)
-                if not patterns:
-                    witnesses = review_vectors(
-                        model, task, self.spec, plan, vectors, inputs, outputs
+                    startup = startup_checks(self.top, self.spec, inputs, outputs, machines)
+                    bench = render(self.top, self.spec, plan, vectors)
+                    (self.directory / "cycle_models.json").write_text(
+                        json.dumps(equations, indent=2)
                     )
-                    checks = {"witnesses": witnesses, "added": []}
+                    for n, probe in enumerate(startup):
+                        filename = f"startup{n}.v"
+                        (self.directory / filename).write_text(probe.pop("bench"))
+                        self.startup.append(filename)
+                    checks["startup"] = startup
+                else:
+                    plan, stimuli, deferred = plan_tests(
+                        model,
+                        task,
+                        self.spec,
+                        inputs,
+                        outputs,
+                        clock,
+                        kind,
+                        feedback,
+                        list(patterns),
+                    )
+                    vectors = evaluate(kind, self.spec, stimuli, inputs, outputs)
+                    if patterns:
+                        plan, vectors, checks = strengthen(
+                            kind, self.spec, inputs, outputs, plan, vectors, patterns
+                        )
+                    bench = render(self.top, self.spec, plan, vectors)
+                    if not patterns:
+                        witnesses = review_vectors(
+                            model, task, self.spec, plan, vectors, inputs, outputs
+                        )
+                        checks = {"witnesses": witnesses, "added": []}
                 if deferred:
                     quality["deferred_to_review"] = deferred
                     self.emit("structural_review", ids=deferred)
@@ -293,7 +377,22 @@ class VerificationExecutor:
             error = check_interface(folder, self.top, self.spec.ir, self.timeout, self.emit)
             if error:
                 return error
-        return verify(folder, self.top, self.benches, self.timeout, self.emit)
+        for n, filename in enumerate(self.startup):
+            issue = simulate(folder, filename, f"startup{n}", self.timeout, self.emit)
+            if issue:
+                return self._conflict(folder, issue)
+        error = verify(folder, self.top, self.benches, self.timeout, self.emit)
+        if self.cycle_based and error and error.stage == self.stage:
+            return self._conflict(folder, error)
+        return error
+
+    def _conflict(self, folder, error):
+        # Agreement by models from the same provider cannot establish RTL fault.
+        self.quality.update(status="inconclusive", round=folder.name, conflict=error.model_dump())
+        self._record_quality(self.quality)
+        return Diagnostic(
+            stage="oracle", kind="conflict", message=f"{error.stage}: {error.message}"
+        )
 
     def check_coverage(self, model, task, source, folder):
         cases = simulation_coverage(
@@ -441,20 +540,25 @@ def port_check(item, spec, netlist, top):
     return actual[attribute] == expected
 
 
-def coverage(model, task, spec, source, cases, netlist, top):
-    lines = source.splitlines()
-    requirements = spec.requirements["requirements"]
+def trace_bindings(model, task, lines, requirements, retry=False):
+    numbered = {
+        n: line
+        for n, line in enumerate(lines, 1)
+        if not retry or re.search(r"(?:<=|(?<![=!<>])=(?!=)|\bif\s*\()", line.split("//")[0])
+    }
     trace = model.ask(
         Trace,
-        prompt_for("Trace"),
+        prompt_for("Trace", retry=retry),
         task=task,
-        requirements=[(r["id"], r["summary"]) for r in requirements],
-        rtl=list(enumerate(lines, 1)),
+        requirements=list(requirements.items()),
+        rtl=list(numbered.items()),
     )
     bindings = {}
     for binding in trace.bindings:
-        if binding.id in bindings or binding.id not in cases:
+        if binding.id in bindings or binding.id not in requirements:
             raise ValueError("Invalid RTL trace IDs")
+        if retry and (len(binding.lines) > 6 or any(n not in numbered for n in binding.lines)):
+            continue  # Malformed additional evidence cannot close an existing gap.
         if any(
             not 1 <= n <= len(lines)
             or not lines[n - 1].strip()
@@ -463,6 +567,25 @@ def coverage(model, task, spec, source, cases, netlist, top):
         ):
             raise ValueError("Invalid RTL trace line")
         bindings[binding.id] = binding.lines
+    return bindings
+
+
+def coverage(model, task, spec, source, cases, netlist, top):
+    lines = source.splitlines()
+    requirements = spec.requirements["requirements"]
+    summaries = {r["id"]: r["summary"] for r in requirements}
+    bindings = trace_bindings(model, task, lines, summaries)
+    # Only recheck missing source evidence for exercised behavior. A failed
+    # netlist check still overrides any cited line, including on the retry.
+    missing = {
+        r["id"]: r["summary"]
+        for r in requirements
+        if cases[r["id"]]
+        and not bindings.get(r["id"])
+        and any(p.startswith("/behavior/") for p in r.get("paths", []))
+    }
+    if missing:
+        bindings.update(trace_bindings(model, task, lines, missing, retry=True))
     rows = []
     for item in requirements:
         key = item["id"]
@@ -497,6 +620,7 @@ def coverage(model, task, spec, source, cases, netlist, top):
         )
     return {
         "total": len(rows),
+        "trace_rechecked": sorted(missing),
         "simulated_ids": [r["id"] for r in rows if r["passed_cases"]],
         "review_only": [r["id"] for r in rows if not r["passed_cases"]],
         "missing": [r["id"] for r in rows if not r["covered"]],

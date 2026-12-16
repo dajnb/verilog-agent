@@ -534,3 +534,169 @@ def test_auto_progress_promotes_longer_verified_prefix(tmp_path):
     assert [entry["outcome"] for entry in entries] == ["baseline", "improved", "passed"]
     assert entries[1]["progress"][1] == 1 and entries[2]["base_round"] == 1
     assert model.calls == [Suite, IndependentReview, Trace]
+
+
+class Clocked(Model):
+    def __init__(self, alternate=None):
+        super().__init__()
+        self.alternate = alternate
+
+    def parse(self, task, emit=None):
+        return design(True)
+
+    def repair(self, *args):
+        pytest.fail("unconfirmed model feedback must not change RTL")
+
+    def ask(self, schema, instruction, **context):
+        from verilog_agent.cycle_model import Equations, Observation, Register
+        from verilog_agent.verification_planner import (
+            CycleAudit,
+            CycleCase,
+            CycleSuite,
+            Segment,
+        )
+
+        if schema is Trace:
+            return self.trace
+        assert "rtl" not in context and "expected" not in context and "equations" not in context
+        self.calls.append(schema)
+        expr = "x if rst_n else 0"
+        if schema is CycleAudit and self.alternate:
+            expr = self.alternate
+        program = Equations(
+            registers=(Register(name="r", width=16, update=expr),),
+            outputs=(Observation(name="y", expression="r"),),
+        )
+        if schema is CycleAudit:
+            return CycleAudit(equations=program, witnesses=(Witness(case=1, step=2),), missing=())
+        assert schema is CycleSuite
+        return CycleSuite(
+            cases=(
+                CycleCase(
+                    goal="capture",
+                    ids=(1,),
+                    segments=(Segment(inputs=(0, 0), repeat=1), Segment(inputs=(9, 1), repeat=3)),
+                ),
+            ),
+            review_only=(2,),
+            equations=program,
+        )
+
+
+CAPTURE = """module extend8(input clk, rst_n, input [7:0] x, output reg [15:0] y);
+always @(negedge clk or negedge rst_n) if (!rst_n) y <= 0; else y <= x;
+endmodule"""
+
+
+def test_clocked_reference_checked_with_real_tools(tmp_path):
+    result = run(Clocked(), "capture", "extend8", [], tmp_path, auto_tb=True, seed=CAPTURE)
+    root = Path(result["directory"])
+    assert result["status"] == "passed"
+    quality = json.loads((root / "verification_quality.json").read_text())
+    assert quality["vectors"] == 4 and quality["witnesses"] == {"1": 4}
+    assert len(quality["startup"]) == 2
+    assert (root / "cycle_models.json").exists()
+    assert (root / "round-0/startup1.log").read_text().startswith("TEST_PASS")
+
+
+def test_clocked_disagreement_never_patches(tmp_path):
+    result = run(Clocked("0"), "capture", "extend8", [], tmp_path, auto_tb=True, seed=CAPTURE)
+    assert result["status"] == "inconclusive" and result["repairs"] == 0
+    assert "disagree" in result["reason"]
+    assert not (Path(result["directory"]) / "round-0").exists()
+
+
+@pytest.mark.parametrize(
+    "bug,stage",
+    [
+        ("if (!rst_n) y <= x[0] ? 16'bx : 0; else y <= x;", "startup1"),
+        ("if (!rst_n) y <= 0; else y <= x + 1;", "smoke"),
+    ],
+)
+def test_startup_and_behavior_conflicts_preserve_candidate(tmp_path, bug, stage):
+    rtl = CAPTURE.replace("if (!rst_n) y <= 0; else y <= x;", bug)
+    result = run(Clocked(), "capture", "extend8", [], tmp_path, auto_tb=True, seed=rtl)
+    root = Path(result["directory"])
+    assert result["status"] == "inconclusive" and result["repairs"] == 0
+    assert result["reason"].startswith(stage)
+    assert (root / "round-0/dut.v").read_text() == rtl
+    assert not (root / "verified.v").exists()
+
+
+def test_probe_preserves_controls_and_catches_disconnected_bus(tmp_path):
+    from verilog_agent.verification_planner import CycleSuite, Segment
+
+    class Zeros(Clocked):
+        def ask(self, schema, instruction, **context):
+            response = super().ask(schema, instruction, **context)
+            if schema is CycleSuite:
+                case = response.cases[0].model_copy(
+                    update={
+                        "segments": (
+                            Segment(inputs=(0, 0), repeat=1),
+                            Segment(inputs=(0, 1), repeat=1),
+                        )
+                    }
+                )
+                return response.model_copy(update={"cases": (case,)})
+            return response
+
+    rtl = CAPTURE.replace("else y <= x;", "else y <= 0;")
+    result = run(Zeros(), "capture", "extend8", [], tmp_path, auto_tb=True, seed=rtl)
+    assert result["status"] == "inconclusive" and result["repairs"] == 0
+    root = Path(result["directory"])
+    rows = json.loads((root / "vectors.json").read_text())["rows"]
+    assert [r["inputs"] for r in rows] == [[0, 0], [0, 1], [128, 0], [255, 1]]
+    assert "cycle=4" in result["reason"]
+
+
+@pytest.mark.parametrize("lines,missing", [((2,), []), ((1,), [1]), ((500,), [1]), ((), [1])])
+def test_targeted_behavior_trace_requires_valid_evidence(lines, missing):
+    spec = design()
+    spec.requirements["requirements"][0]["paths"] = ["/behavior/extend"]
+
+    class Recheck:
+        def ask(self, schema, prompt, **context):
+            assert schema is Trace
+            if len(context["requirements"]) == 2:
+                return Trace(bindings=(Binding(id=2, lines=(1,)),))
+            assert context["requirements"] == [(1, "sign extend")]
+            return Trace(bindings=(Binding(id=1, lines=lines),))
+
+    report = coverage(
+        Recheck(),
+        "extend",
+        spec,
+        "module demo;\nassign y=$signed(x);\nendmodule",
+        {1: [1], 2: []},
+        {"modules": {}},
+        "demo",
+    )
+    assert report["trace_rechecked"] == [1]
+    assert report["missing"] == missing
+
+
+def test_clocked_review_alone_never_rewrites_or_skips_coverage(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from verilog_agent.generation import CodeReview, DesignPlan
+
+    state = {
+        "files": {"extend8": CAPTURE},
+        "review": CodeReview(errors=("possible reset conflict",), warnings=()),
+        "plan": DesignPlan(
+            blocks=(), signals=(), datapath="", control_and_timing="", verification_goals=()
+        ),
+    }
+    monkeypatch.setattr(
+        "verilog_agent.agent.workflow", lambda *a: SimpleNamespace(invoke=lambda _: state)
+    )
+    result = run(Clocked(), "capture", "extend8", [], tmp_path, auto_tb=True)
+    assert result["reason"] == "passed_with_review_warning" and result["repairs"] == 0
+    assert (Path(result["directory"]) / "coverage.json").exists()
+
+    model = Clocked()
+    model.trace = Trace(bindings=())
+    result = run(model, "capture", "extend8", [], tmp_path, auto_tb=True)
+    assert result["reason"] == "coverage_gap" and result["repairs"] == 0
+    assert not (Path(result["directory"]) / "verified.v").exists()

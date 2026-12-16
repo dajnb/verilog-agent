@@ -155,6 +155,8 @@ def run(
             except ValueError as exc:
                 failure = Diagnostic(stage="oracle", kind="verification", message=str(exc))
                 repairs.record(current, "prepare_tests", None, failure, "stop")
+                if executor.cycle_based:
+                    return finish("inconclusive", str(exc))
                 return finish("error", str(exc))
         while True:
             folder = stage_source(source)
@@ -173,6 +175,7 @@ def run(
                     return finish("failed", "unsupported_rtl")
             else:
                 error = executor.verify(folder)
+            review_warning = False
             if not error and state:
                 report = (
                     state["review"]
@@ -180,7 +183,11 @@ def run(
                     else audit_code(model, state["context"], {"candidate": source}, emit)
                 )
                 save(folder / "code_review.json", report.model_dump())
-                if report.errors:
+                if report.errors and executor.cycle_based:
+                    # A review alone cannot override two executable traces. Coverage still gates acceptance.
+                    review_warning = True
+                    emit("review_warning", errors=report.errors, action="check_coverage")
+                elif report.errors:
                     error = Diagnostic(
                         stage="code_review", kind="logic", message=" ".join(report.errors)
                     )
@@ -189,12 +196,16 @@ def run(
             if not error:
                 repairs.record(current, method, source, None, "passed")
                 (directory / "verified.v").write_text(source)
-                return finish("passed", "all_checks_passed")
+                reason = "passed_with_review_warning" if review_warning else "all_checks_passed"
+                return finish("passed", reason)
 
             if error.stage != getattr(executor, "stage", None):
                 error = check_expectation(task, spec, error)
             origin = attribute(error)
             emit("diagnosis", origin=origin, **error.model_dump())
+            if origin == "oracle" and error.kind == "conflict":
+                repairs.record(current, method, source, error, "stop")
+                return finish("inconclusive", error.message)
             if origin in ("testbench", "coverage", "oracle"):
                 repairs.record(current, method, source, error, "stop")
                 return finish(

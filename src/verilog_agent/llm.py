@@ -12,7 +12,7 @@ from .semantic_ir import Corrections, SemanticIR, extract
 from .semantic_ir.plan import Inventory, Projection, plan, resolve
 from .semantic_ir.review import Review
 from .verification import Trace
-from .verification_planner import IndependentReview, Suite
+from .verification_planner import CycleAudit, CycleSuite, IndependentReview, Suite
 
 
 class LanguageModel:
@@ -59,6 +59,8 @@ class LanguageModel:
                     Trace,
                     Suite,
                     IndependentReview,
+                    CycleAudit,
+                    CycleSuite,
                 )
                 else 1200,
                 messages=[

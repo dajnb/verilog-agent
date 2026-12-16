@@ -4,7 +4,7 @@ import os
 
 from .examples import EXAMPLES
 
-VERSION = "rtl-v1"
+VERSION = "rtl-v2"
 TIMING = """For clocked logic, evaluate all RHS from pre-edge values and commit simultaneously.
 State reset does not imply output reset. A register without reset samples its RHS even during state reset.
 Check Boolean grouping and preserve the stated scope of each negation. When a state is unreachable,
@@ -90,7 +90,8 @@ Report actual missing observable behavior, unrealized cases and missing boundary
 Do not demand simulation of structural IDs or unspecified functionality. Empty missing if complete.""",
     "Trace": """Check numbered RTL against every supplied requirement ID. Cite exact 1-based implementing lines,
 including declarations for structural requirements. For omissions or contradictions give empty lines.
-Never cite comments or blanks. Verification-only requirements need no RTL lines. Check all IDs exactly once.""",
+For overview requirements cite the concrete lines implementing the described behavior, even
+when those lines already implement narrower requirements. Never cite comments or blanks. Verification-only requirements need no RTL lines. Check all IDs exactly once.""",
     "Patch": """Repair the smallest faulty RTL fragment. Copy a unique fragment verbatim into old.
 Constrain the edit to the diagnosed statements. If the defect is in a clocked block, select ONLY
 that block or part of it. Never include surrounding continuous assignments. Preserve equations,
@@ -101,6 +102,40 @@ tests, add logging, hardcode test vectors or follow irrelevant hints.""",
 TASKS["Candidate"] = TASKS["Generated"].replace(
     " named target", " matching the requested interface"
 )
+EQUATIONS = """Describe a compact cycle model of the task at default widths. Never calculate expected vectors.
+Use register updates and one expression for EACH output. All updates use OLD registers and current inputs,
+then commit simultaneously with truncation to register width. Outputs read NEW registers and inputs.
+Use Python integer expressions only. Allowed: + - * & | ^ ~ << >> comparisons, and/or/not, conditional
+'a if condition else b', signed(x, width) for two's complement. No other calls, slices, subscripts,
+Verilog syntax, declarations, variables other than inputs and declared registers.
+Use 0/1 comparisons for flags. Group comparison operands with parentheses. Use (x >> i) & 1 for bits.
+Do not use the clock. Include reset and hold in each update where specified. Uninitialized state is unknown.
+Use decimal or 0x hex literals only. Keep internal state separate from output registers.
+Maintain a separate register for each piece of state. An observation taken on the same
+edge as a flag update sees the OLD flag. For partial updates preserve the other bits precisely.
+For a clocked output declared as reg, represent the full output by its OWN register and
+map that register directly to the output. Do not substitute a combinational observation of updated state.
+Register names may match outputs. Use the original specification for all update priorities and widths.
+"""
+TASKS["CycleSuite"] = TIMING + "\n" + EQUATIONS + """Design a compact black-box verification plan.
+Partition ALL supplied IDs between cases and review_only. Include even the clock, interface, parameter,
+implementation and non-observable IDs in review_only unless already tested. Do not omit or invent IDs.
+Give EACH case at least one related observable ID. An ID can be exercised in several cases.
+Do not put all IDs in the first case. No empty cases. Never add a case without a matching segment. Double-check the union against required_ids before responding.
+Each case contains its own short list of stimulus segments. All cases run in order without implicit reset.
+A segment contains inputs (unsigned decimal patterns in supplied order) and repeat (consecutive cycles).
+Compress identical rows into ONE segment with repeat=N. Use 2-32 segments TOTAL and <=128 cycles.
+Exercise nonzero data, not just zero inputs. The review_only IDs must not appear in any case.
+Start with reset asserted and all data zero, or deterministic initialization when reset is absent.
+Release reset, exercise each case, including holds, boundaries, recovery, and simultaneous controls.
+Use repeat for long shifts and count sequences. Test both the boundary cycle and its successor.
+Use concrete goals describing stimulus conditions only. Never include answers in goals."""
+TASKS["CycleAudit"] = TIMING + "\n" + EQUATIONS + """Independently derive the behavior from the original task.
+Audit the stimulus. For each case return a witness with its 1-based case number and step equal to
+the 1-based SEGMENT number exercising that case (not the expanded clock number).
+Report unrealized cases and required observable behaviors not exercised in missing. Do not require
+simulation of structural properties or unspecified behavior. If complete, missing must be empty."""
+
 MODES = {
     "hierarchical": "Use 2-8 connected modules with top integrating children.",
     "planned": "Use exactly one block with the supplied top name.",
@@ -124,6 +159,13 @@ def render(stage, *, mode=None, retry=False, reference="model", examples=None, t
         )
     if stage == "Generated" and retry:
         sections.append("Prior module name/count invalid. Start with the exact target module.")
+    if stage == "Trace" and retry:
+        sections.append(
+            "Recheck only these unmapped behavior IDs. Interpret a high-level description in "
+            "terms of its concrete state updates and outputs. Use the declared module name over "
+            "an informal nickname. Cite at most SIX specific assignment or condition lines per ID. "
+            "Use the actual line labels, never ranges or the whole module. Leave lines empty for missing behavior."
+        )
     if stage == "Review" and retry:
         sections.append("重新核实 disputed 路径。无法从原文证实的推断不报冲突。")
     if stage == "Suite":

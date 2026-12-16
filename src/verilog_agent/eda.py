@@ -100,20 +100,27 @@ def execute(command: list[str], folder: Path, stage: str, timeout: float, emit) 
     return "" if passed else (log or "Missing TEST_PASS marker")
 
 
+def simulate(folder, bench, stage, timeout, emit):
+    output = f"{stage}.vvp"
+    compile_cmd = ["iverilog", "-g2012", "-s", "tb", "-o", output, "dut.v", f"../{bench}"]
+    failure = execute(compile_cmd, folder, f"compile_{stage}", timeout, emit)
+    if failure:
+        return diagnose(f"compile_{stage}", failure)
+    failure = execute(["vvp", "-n", output], folder, stage, timeout, emit)
+    if failure:
+        return diagnose(stage, failure)
+    return None
+
+
 def verify(folder: Path, top: str, benches: list[str], timeout: float, emit) -> Diagnostic | None:
     # No shell. The only user-controlled Yosys identifier is validated here.
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", top):
         raise ValueError("invalid top module")
     for index, bench in enumerate(benches):
         stage = "smoke" if index == 0 else f"regression{index}"
-        output = f"{stage}.vvp"
-        compile_cmd = ["iverilog", "-g2012", "-s", "tb", "-o", output, "dut.v", f"../{bench}"]
-        failure = execute(compile_cmd, folder, f"compile_{stage}", timeout, emit)
-        if failure:
-            return diagnose(f"compile_{stage}", failure)
-        failure = execute(["vvp", "-n", output], folder, stage, timeout, emit)
-        if failure:
-            return diagnose(stage, failure)
+        error = simulate(folder, bench, stage, timeout, emit)
+        if error:
+            return error
     script = f"read_verilog -sv dut.v; synth -top {top}; check -assert; stat"
     failure = execute(["yosys", "-p", script], folder, "synthesis", timeout, emit)
     return diagnose("synthesis", failure) if failure else None

@@ -121,7 +121,7 @@ verilog-agent replay
 | 职责 | 实现 |
 |---|---|
 | [验证规划](src/verilog_agent/verification_planner.py) | 一次模型调用生成场景、原子需求 ID 映射和输入序列。规划器只读取任务和规格信息。 |
-| [参考模型](src/verilog_agent/reference_model.py) | 对识别到的纯符号扩展、零扩展和示例接口的无符号饱和累加器，由 Python 计算期望值。其他任务通过另一次模型调用复核期望值和实际触发步骤，日志显示 `reference kind=model`。 |
+| [参考模型](src/verilog_agent/reference_model.py) | 对识别到的纯符号扩展、零扩展和示例接口的无符号饱和累加器，由 Python 计算期望值。其他组合逻辑使用模型复算。通用单时钟任务使用[逐拍参考模型](src/verilog_agent/cycle_model.py)，日志显示 `reference kind=cycle_models`。 |
 | [验证执行](src/verilog_agent/verification.py) | `VerificationExecutor` 固定测试台，调用 Icarus 和 Yosys，返回诊断和需求覆盖报告。各轮修复重复使用同一组输入和期望输出。 |
 
 启用 `--auto-tb` 后，有 Python 参考模型的任务通常增加两次调用，分别用于联合规划和最终 RTL 行号审查。其他任务还需要一次验证复核。规划结果未通过内容检查时最多再规划一次。自动测试支持 2 至 128 组向量，每行输入和预期输出按接口顺序排列，不含时钟。时序向量连续执行，每行一个有效边沿。异步复位有效时还在边沿前检查。所有输出按位精确比较，X/Z 也会失败。
@@ -130,10 +130,14 @@ verilog-agent replay
 
 - 饱和累加器按上一拍状态和本拍输入检查条件。8 位示例覆盖复位、非零时复位、三种使能保持、首次累加、连续累加、恰好到达上限、从下方跨过上限、恰好多出 1、饱和后继续加、饱和后复位并重新累加。比如 `255 + 1` 只能证明饱和保持，`254 + 2` 才能证明从未饱和状态溢出 1。
 - 位宽扩展检查零、最高位为零的最大值、仅最高位为一和全一。若已有向量未触发指定场景，或缺少必要边界条件，Python 在序列末尾追加激励，重新计算期望值并核对实际触发步骤。超出向量或场景预算时要求缩短计划。
-- 其他设计使用同一模型的新请求，复核时不传入候选 RTL 和原期望值数组。要求复算每拍输出，为每个场景指出实际触发的步骤，并报告漏测。期望值冲突、触发步骤不匹配或发现缺口时，反馈给规划器重新生成一次。仍不可信时停止，不进入 RTL 修复。两次模型判断仍可能出现共同错误。
-- `verification_quality.json` 中 `missing_before` 记录整个原序列未出现的条件。`added` 还包含在其他场景出现过、但在指定场景内缺失的条件。`witnesses` 标明每个场景的触发步骤，从 1 开始计数。`ready` 表示测试已准备好，`simulated` 表示已按顺序核对全部仿真通过标记，最终任务结论查看 `report.json`。
+- 通用单时钟任务中，`CycleSuite` 根据题面和接口生成寄存器更新规则、输出表达式和场景。每个场景自带输入片段，`repeat` 表示连续保持的拍数。`CycleAudit` 只看到需求、场景和输入，不接收第一份规则、期望值或候选 RTL。它独立推导第二份规则，并指出每个场景对应的片段。
+- Python 解析受限整数表达式，按旧状态计算所有寄存器，统一按位宽截断并提交，再读取输出。支持条件表达式、比较、位操作和 `signed(x, width)`。不执行模型提供的 Python 程序。未知初态不会默认为零。两份规则必须在所有测试拍上给出相同且确定的值，否则最多重新规划一次。
+- Icarus 在有效边沿前接收激励，等非阻塞赋值生效后采样。存在复位时，另起独立仿真分别让其他输入全零、全一，检查第一个有效边沿。若两份规则均不能确定某个启动输出，只检查该输出有无 X/Z。持续不变的多位输入会追加一轮变化激励，保留控制信号顺序，不给新增探针分配需求编号。
+- 逐拍模型与仿真冲突、出现启动未知值或两次规划均无法确立规则时，任务返回 `inconclusive`，不生成 `verified.v`，也不凭这些信息修改 RTL。两次请求来自相同模型，仍可能共同误解需求。需要强制检查特定时序时可另加可信的 `--tb`。接口、编译、综合、手写测试台和内置参考模型的修复路径保持不变。
+- 其他组合逻辑继续使用独立请求复算期望值和场景触发步骤。
+- `verification_quality.json` 中 `missing_before` 记录整个原序列未出现的条件。`added` 还包含在其他场景出现过、但在指定场景内缺失的条件。`witnesses` 标明每个场景的触发步骤，从 1 开始计数。重复片段记录末拍，不能据此推断片段内首次触发的时刻。`ready` 表示测试已准备好，`simulated` 表示已按顺序核对全部仿真通过标记，最终任务结论查看 `report.json`。
 
-工具和代码审查通过后，执行器核对逐条仿真日志、源码行号和网表证据。缺少必要证据时返回 `coverage_gap`，不输出 `verified.v`。
+工具通过后，执行器核对逐条仿真日志、源码行号和网表证据。逐拍模型路径中，单独的模型审查异议记录为 `review_warning`，其余检查通过时报告原因为 `passed_with_review_warning`。已仿真但缺源码行号的行为条目最多定向复核一次，网表检查失败仍会阻止通过。缺少必要证据时返回 `coverage_gap`，不输出 `verified.v`。
 
 验证规划漏掉结构项时，程序把相应编号补入 `review_only`，并在 `verification_quality.json` 的 `deferred_to_review` 记录。它们仍需源码或网表证据，不计作仿真通过。缺少核心需求编号、出现未知编号或没有可检查输出时，规划仍会被拒绝。
 
@@ -142,6 +146,8 @@ verilog-agent replay
 | `verification_plan.json` | 场景目标、原子需求 ID、仅审查项 |
 | `vectors.json` | 输入、期望输出及从 1 开始的场景编号 |
 | `verification_quality.json` | 参考模型、复核拒绝记录、补充场景、触发步骤及仿真状态 |
+| `cycle_models.json` | 两份逐拍模型和原始输入片段，追加激励见 `vectors.json` |
+| `startup*.v` | 复位首拍独立测试，按需生成 |
 | `auto_tb.v` | 固定自检测试台，可在后续运行中用 `--tb` 复用 |
 | `coverage.json` | 逐条需求的 RTL 行号、已通过场景、网表检查结果和缺失 ID |
 
@@ -189,12 +195,14 @@ verilog-agent run --spec spec.txt --top my_module --tb smoke.v --tb regression.v
 
 ## 统一 Prompt 与示例
 
-[Prompt 目录](src/verilog_agent/prompts/__init__.py) 集中管理 `rtl-v1` 的 14 个调用阶段。每次请求拼接通用约束、阶段规则和 1～3 条[短示例](src/verilog_agent/prompts/examples.py)。30 条独立示例分别给出输入、正确做法和常见错误，两个 RTL 生成入口共用同一组示例。选择只依赖阶段和验证模式，不查询数据库，也不根据题号选择答案。
+[Prompt 目录](src/verilog_agent/prompts/__init__.py) 集中管理 `rtl-v2` 的 16 个调用阶段。每次请求拼接通用约束、阶段规则和 1～3 条[短示例](src/verilog_agent/prompts/examples.py)。30 条独立示例分别给出输入、正确做法和常见错误，两个 RTL 生成入口共用同一组示例。选择只依赖阶段和验证模式，不查询数据库，也不根据题号选择答案。
 
 ```bash
 # 离线列出阶段，预览生成和验证提示词
 verilog-agent prompt
 verilog-agent prompt Generated
+verilog-agent prompt CycleSuite
+verilog-agent prompt CycleAudit
 verilog-agent prompt Suite --reference model
 verilog-agent prompt DesignPlan --mode planned
 
@@ -205,7 +213,7 @@ VERILOG_AGENT_FEW_SHOT=0 verilog-agent batch benchmarks/scalebench15/tasks.jsonl
 
 使用 `--auto-tb` 时，生成流程先保存初始候选 `generated/*.v`，再独立规划验证。规划器和期望值复核器均看不到候选源码。验证规划失败时可单独检查初稿，只有通过全部内部检查的版本才写入 `verified.v`。对于明确要求某个输入闲置、时钟不得参与数据运算等否定约束，覆盖检查还会核对 Yosys 网表中的实际连接。
 
-[五题实测记录](benchmarks/scalebench15/prompt-v1.md) 分别列出 Agent 自检、独立仿真和外部等价检查结果。
+可查看[原版五题实测](benchmarks/scalebench15/prompt-v1.md)与[验证模块重构后的固定候选回放](benchmarks/scalebench15/verification-v2.md)。
 
 ## 批量输入
 

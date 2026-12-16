@@ -179,3 +179,5 @@ EXAMPLES = {
     ),
 }
 EXAMPLES["Candidate"] = EXAMPLES["Generated"]
+EXAMPLES["CycleSuite"] = (EXAMPLES["Suite"][2], EXAMPLES["IndependentReview"][0])
+EXAMPLES["CycleAudit"] = (EXAMPLES["IndependentReview"][0], EXAMPLES["CodeReview"][0])
