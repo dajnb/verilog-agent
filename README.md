@@ -181,7 +181,33 @@ verilog-agent run --spec spec.txt --top my_module --tb smoke.v --tb regression.v
 - 规格中写明模块签名和预期行为。第一个 `--tb` 是原测试，后续每一个是独立回归测试。每个测试台顶层均命名为 `tb`，单独编译，成功时单独打印一行 `TEST_PASS`。
 - 失败时建议用 `$fatal(1, "MISMATCH signal=y cycle=1 input=%h expected=%h actual=%h", x, expected, y);`。其他格式保留日志摘要并做启发式分类。失败信号可能是症状，置信度是规则分数。
 - MVP 将多个模块合并成单文件 RTL，限制预处理指令、初始块和多数系统任务。仅使用可信测试台。示例见 [examples](src/verilog_agent/examples)。仿真结论受测试覆盖范围限制。
-- 每个 EDA 子进程默认限时 15 秒。工具缺失或超时返回 `tool_error`。连续出现相同代码、补丁无法唯一匹配、用尽修复预算时停止，非通过状态返回非零退出码。
+- 每个 EDA 子进程默认限时 15 秒。工具缺失或超时返回 `tool_error`。无效补丁、重复候选和重新规划都消耗修复预算。非通过状态返回非零退出码。
+
+## 第四阶段修复决策与回滚
+
+[repair.py](src/verilog_agent/repair.py) 在单次任务内维护诊断、候选版本和修复历史。使用相同的测试台和向量比较每次修改。
+
+1. **归因**。结合失败阶段、文件位置和仿真输出区分 RTL、接口、测试台、工具、期望值和覆盖问题。手写测试台按上面的十六进制 `MISMATCH` 格式输出时，对可识别的纯位宽扩展额外复算。测试台语法错误、缺少成功标记、发现期望值冲突或验证证据不足时停止改码。其他自定义断言仍可能被归为 RTL 故障。
+2. **局部修复**。向模型提供诊断和最近三轮的尝试摘要。只允许替换能在基准版本中唯一定位的片段。重复代码跳过 EDA。
+3. **比较与回滚**。先按静态检查、各套测试的编译与仿真、综合、源码审查的顺序比较进度。同一自动仿真阶段再比较连续通过的向量数。进度相同或倒退时保留原基准。这个排序用于选择下一次修改的起点，无法衡量全部功能的正确性。
+4. **重新规划**。单模块任务出现无效补丁、重复候选或修复无进展时，若使用支持结构化调用的模型且有剩余预算，可重新规划并生成一次完整单模块 RTL。之后仍可继续局部修复。默认 `--max-repairs 3` 限制修复尝试次数，一次重新规划可能调用模型多次。
+
+```bash
+# 离线演示局部修复，使用真实 Icarus 和 Yosys
+verilog-agent demo
+verilog-agent replay
+
+# 已配置模型时，从错误 RTL 开始，运行内置冒烟测试和 256 组回归
+verilog-agent run --seed src/verilog_agent/examples/broken.v --max-repairs 3
+
+# 故意耗尽预算，预期非零退出
+verilog-agent demo --max-repairs 0
+
+# 复现补丁引入语法错误后的回滚和重新规划，模型使用测试替身
+pytest -q tests/test_repair.py -k stalled_patch
+```
+
+查看 `runs/<id>/repair_history.json` 中的候选哈希、来源、基准轮次、诊断、变更摘要及决策结果。`report.json` 的 `best_round` 指向已选版本。失败时如有可比较的候选，保存为 `best_candidate.v`，该文件仍未通过验证。只有通过所有启用的检查才写入 `verified.v`。回放时可查看 `repair_decision`、`rollback` 和 `replan` 事件。
 
 ## 架构与回放
 

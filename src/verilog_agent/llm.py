@@ -109,9 +109,10 @@ class LanguageModel:
     def repair(self, task, spec, hints, source, diagnostic):
         return self.ask(
             Patch,
-            "You are a Verilog engineer. Replace the buggy assignment using the reference fix. "
-            "Copy the original assignment verbatim into old. In new, use the reference expression "
-            "adapted to the actual signals. Keep the interface unchanged. Never copy the bug into new.",
+            "Repair the smallest faulty RTL fragment indicated by the diagnostic. "
+            "Copy a unique fragment verbatim into old. Put its synthesizable replacement in new. "
+            "Preserve correct behavior and meet the exact user interface. Use hints only if "
+            "relevant. Avoid failed attempts. Do not change the tests, emit logs or hardcode vectors.",
             task=task,
             spec=spec.model_dump(),
             diagnostic=diagnostic.model_dump(),

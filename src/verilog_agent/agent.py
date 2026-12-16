@@ -1,4 +1,3 @@
-import difflib
 import json
 import re
 from pathlib import Path
@@ -8,6 +7,7 @@ from uuid import uuid4
 from .eda import ToolError
 from .generation import audit_code, workflow
 from .models import Diagnostic, Patch, Spec
+from .repair import Repairs, attribute, check_expectation
 from .retrieval import rank
 from .semantic_ir import Clarification
 from .verification import VerificationExecutor
@@ -81,12 +81,18 @@ def run(
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
         display(record)
 
+    repairs = Repairs(directory, emit)
+    method = "seed" if seed is not None else "generate"
+    source = None
+
     def finish(status: str, reason: str):
+        best_round = repairs.save(status, reason)
         result = {
             "status": status,
             "reason": reason,
             "repairs": current,
             "directory": str(directory),
+            "best_round": best_round,
         }
         save(directory / "report.json", result)
         emit("finish", **result)
@@ -126,7 +132,12 @@ def run(
         emit("spec", **spec.model_dump(exclude={"ir", "requirements"}))
         executor = VerificationExecutor(directory, top, spec, tests, timeout, emit)
         if auto_tb:
-            executor.prepare(model, task)
+            try:
+                executor.prepare(model, task)
+            except ValueError as exc:
+                failure = Diagnostic(stage="oracle", kind="verification", message=str(exc))
+                repairs.record(current, "prepare_tests", None, failure, "stop")
+                return finish("error", str(exc))
         hints = retrieve()
         state = None
         if seed is not None:
@@ -145,22 +156,27 @@ def run(
             source = "\n".join(files.values())
         else:
             source = model.generate(task, spec, hints)
-        seen = set()
         while True:
             folder = stage_source(source)
-            if source in seen:
-                return finish("failed", "repeated_candidate")
-            seen.add(source)
+            if method == "replan":
+                save(folder / "design_plan.json", state["plan"].model_dump())
+            repairs.seen.add(source)
             # Limit candidates to synthesizable RTL. Testbench output belongs to tb.
             if re.search(
                 r"`|\$(?!(signed|unsigned|clog2|bits)\b)|\b(?:initial|final|bind|force)\b", source
             ):
-                return finish("failed", "unsupported_rtl")
-            error = executor.verify(folder)
+                error = Diagnostic(
+                    stage="unsupported", kind="unsupported", message="unsupported_rtl"
+                )
+                if not repairs.best:
+                    repairs.record(current, method, source, error, "stop")
+                    return finish("failed", "unsupported_rtl")
+            else:
+                error = executor.verify(folder)
             if not error and state:
                 report = (
                     state["review"]
-                    if current == 0
+                    if method != "patch"
                     else audit_code(model, state["context"], {"candidate": source}, emit)
                 )
                 save(folder / "code_review.json", report.model_dump())
@@ -169,32 +185,55 @@ def run(
                         stage="code_review", kind="logic", message=" ".join(report.errors)
                     )
             if not error and auto_tb and not executor.check_coverage(model, task, source, folder):
-                return finish("failed", "coverage_gap")
+                error = Diagnostic(stage="coverage", kind="evidence", message="coverage_gap")
             if not error:
+                repairs.record(current, method, source, None, "passed")
                 (directory / "verified.v").write_text(source)
                 return finish("passed", "all_checks_passed")
-            emit("diagnosis", **error.model_dump())
+
+            if error.stage != getattr(executor, "stage", None):
+                error = check_expectation(task, spec, error)
+            origin = attribute(error)
+            emit("diagnosis", origin=origin, **error.model_dump())
+            if origin in ("testbench", "coverage", "oracle"):
+                repairs.record(current, method, source, error, "stop")
+                return finish(
+                    "failed", "coverage_gap" if origin == "coverage" else f"{origin}_error"
+                )
+            improved = repairs.evaluate(current, method, source, state, error, folder, executor)
             if current >= max_repairs:
                 return finish("failed", "repair_limit")
-            hints = retrieve(error)
-            patch = model.repair(task, spec, hints, source, error)
-            emit("patch", **patch.model_dump())
-            try:
-                revised = patch.apply(source)
-            except ValueError:
-                return finish("failed", "invalid_patch")
-            diff = difflib.unified_diff(
-                source.splitlines(True),
-                revised.splitlines(True),
-                fromfile="before.v",
-                tofile="after.v",
-            )
-            (folder / "patch.diff").write_text("".join(diff))
-            current += 1
-            source = revised
+
+            base = repairs.best
+            hints = retrieve(base.error)
+            while True:
+                method = repairs.choose(model, top, improved)
+                feedback = repairs.feedback()
+                emit(
+                    "repair_decision",
+                    action=method,
+                    base_round=base.number,
+                    remaining=max_repairs - current,
+                )
+                repairs.save("running", method)
+                current += 1
+                source, state, rejection = repairs.propose(
+                    model, task, top, spec, hints, method, current, folder, feedback
+                )
+                if not rejection:
+                    break
+                emit("rollback", to_round=base.number, reason=rejection)
+                if current >= max_repairs or not hasattr(model, "ask"):
+                    return finish("failed", rejection)
+                improved = False
     except Clarification as exc:
         return finish("need_clarification", str(exc))
     except ToolError as exc:
+        failure = Diagnostic(stage="tool", kind="tool", message=str(exc))
+        repairs.record(current, method, source, failure, "stop")
         return finish("tool_error", str(exc))
     except (ValueError, OSError, RuntimeError) as exc:
+        if current and repairs.history and repairs.history[-1]["round"] < current:
+            failure = Diagnostic(stage="model", kind="proposal", message=str(exc))
+            repairs.record(current, method, None, failure, "stop")
         return finish("error", str(exc))

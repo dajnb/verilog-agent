@@ -33,6 +33,7 @@ def diagnose(stage: str, log: str) -> Diagnostic:
             kind="sign_extension" if sign_loss else "logic",
             message=match[0],
             signal=name,
+            input_value=value,
             cycle=int(cycle),
             expected=expected,
             actual=actual,
@@ -78,7 +79,8 @@ def execute(command: list[str], folder: Path, stage: str, timeout: float, emit) 
         # Bound memory use for verbose synthesis logs. Keep the end with the verdict.
         stream.seek(max(0, log_path.stat().st_size - 1_048_576))
         log = stream.read().decode(errors="replace")
-    if code < 0 or code in (126, 127) or "Unable to find" in log or "ABC: execution failed" in log:
+    missing_tool = "Unable to find" in log and "Unable to find the root module" not in log
+    if code < 0 or code in (126, 127) or missing_tool or "ABC: execution failed" in log:
         raise ToolError(f"{stage}: execution error {code}, see {log_path}")
     passed = code == 0
     if command[0] == "vvp":

@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from verilog_agent.agent import EXAMPLES, Demo, run
-from verilog_agent.models import Spec
+from verilog_agent.models import Patch, Spec
 from verilog_agent.reference_model import evaluate, select_reference
 from verilog_agent.semantic_ir.schema import SemanticIR, Timing
 from verilog_agent.verification import (
@@ -438,3 +438,44 @@ def test_saturation_missed_by_original_sequence_is_caught(tmp_path):
     assert failure.stage == "smoke" and failure.cycle > 12
     (folder / "dut.v").write_text(rtl.replace("sum == 255", "total > 255"))
     assert execute_bench("new") is None
+
+
+def test_manual_wrong_expected_is_not_repaired_as_rtl(tmp_path):
+    model = Model()
+    bench = tmp_path / "wrong_expected.v"
+    bench.write_text((EXAMPLES / "smoke.v").read_text().replace("ffff", "00ff"))
+    correct = (EXAMPLES / "broken.v").read_text().replace("{8'b0, x}", "$signed(x)")
+    result = run(
+        model, (EXAMPLES / "spec.txt").read_text(), "extend8", [bench], tmp_path, seed=correct
+    )
+    assert result["reason"] == "oracle_error" and result["repairs"] == 0
+    entry = json.loads((Path(result["directory"]) / "repair_history.json").read_text())["history"][
+        0
+    ]
+    assert entry["origin"] == "oracle"
+    assert "reference=ffff" in entry["diagnostic"]["message"]
+
+
+def test_auto_progress_promotes_longer_verified_prefix(tmp_path):
+    class Steps(Model):
+        def repair(self, task, spec, hints, source, diagnostic):
+            if diagnostic.cycle == 1:
+                return Patch(old="{8'b0, x}", new="16'hffff")
+            assert source.count("16'hffff") == 1
+            return Patch(old="16'hffff", new="$signed(x)")
+
+    model = Steps()
+    result = run(
+        model,
+        "extend",
+        "extend8",
+        [],
+        tmp_path,
+        auto_tb=True,
+        seed=(EXAMPLES / "broken.v").read_text(),
+    )
+    root = Path(result["directory"])
+    entries = json.loads((root / "repair_history.json").read_text())["history"]
+    assert [entry["outcome"] for entry in entries] == ["baseline", "improved", "passed"]
+    assert entries[1]["progress"][1] == 1 and entries[2]["base_round"] == 1
+    assert model.calls == [Suite, IndependentReview, Trace]

@@ -20,7 +20,7 @@ def display(record):
     elif event == "patch":
         details = f"{record['old']!r} -> {record['new']!r}"
     elif event == "diagnosis":
-        details = f"{record['kind']}  {record['message']}"
+        details = f"{record.get('origin', 'unknown')}  {record['kind']}  {record['message']}"
     elif event == "finish":
         details = f"{record['status']}  {record['reason']}  {record['directory']}"
     else:

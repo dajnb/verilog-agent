@@ -47,7 +47,9 @@ class Diagnostic(Record):
     kind: str
     message: str
     signal: str | None = None
+    input_value: str | None = None
     cycle: int | None = None
     expected: str | None = None
     actual: str | None = None
     confidence: float = 0.4
+    history: list[dict] = Field(default_factory=list)

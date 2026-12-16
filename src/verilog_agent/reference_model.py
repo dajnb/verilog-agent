@@ -41,6 +41,12 @@ def select_reference(task, spec, inputs, outputs):
     return "sign_extension" if signed else "zero_extension"
 
 
+def widen(kind, value, src, dst):
+    if kind == "sign_extension" and value & (1 << (src - 1)):
+        value -= 1 << src
+    return value % (1 << dst)
+
+
 def evaluate(kind, spec, vectors, inputs, outputs):
     if kind == "model":
         return vectors
@@ -61,9 +67,7 @@ def evaluate(kind, spec, vectors, inputs, outputs):
             value = total
         elif kind in ("zero_extension", "sign_extension"):
             src = next(iter(inputs.values()))
-            value = row.inputs[0]
-            if kind == "sign_extension" and value & (1 << (src - 1)):
-                value -= 1 << src
+            value = widen(kind, row.inputs[0], src, width)
         else:
             raise ValueError("Unknown reference model")
         rows.append(row.model_copy(update={"expected": (value & limit,)}))

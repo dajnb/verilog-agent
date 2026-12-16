@@ -47,6 +47,7 @@ class AgentState(TypedDict, total=False):
     hints: list[str]
     mode: str
     routing: Decision
+    repair_feedback: dict
     plan: DesignPlan
     context: dict
     files: dict[str, str]
@@ -119,6 +120,9 @@ def audit_code(model, context_data, files, emit):
 
 def workflow(model, emit):
     def router(state):
+        if state.get("repair_feedback"):
+            emit("replan", mode="planned", base_round=state["repair_feedback"]["base_round"])
+            return {"mode": "planned"}
         decision = decide(state["task"], state["spec"], model.ask)
         emit("route", **decision.model_dump(mode="json"))
         return {"mode": decision.mode, "routing": decision}
@@ -154,11 +158,17 @@ def workflow(model, emit):
             "Plan synthesizable RTL. Specify exact module port declarations, widths, internal "
             "signals, control states, timing and checks. Dependencies list only directly instantiated "
             "module names. "
-            + instructions[mode],
+            + instructions[mode]
+            + (
+                " Revise the architecture to fix the supplied failures. Avoid failed changes."
+                if state.get("repair_feedback")
+                else ""
+            ),
             task=state["task"],
             top=top,
             interface=state["spec"].ir.model_dump() if state["spec"].ir else None,
             decisions=(state["spec"].requirements or {}).get("decisions", {}),
+            repair_feedback=state.get("repair_feedback"),
         )
         if mode == "adaptive":
             mode = "hierarchical" if len(plan.blocks) > 1 else "planned"
@@ -195,6 +205,7 @@ def workflow(model, emit):
                     ),
                     context=state["context"],
                     target=block.name,
+                    repair_feedback=state.get("repair_feedback"),
                     dependency_interfaces={dep: headers[dep] for dep in block.dependencies},
                 )
                 clean = re.sub(r"//[^\n]*|/\*.*?\*/", "", result.rtl, flags=re.DOTALL)
