@@ -103,6 +103,38 @@ def live(
 
 
 @app.command()
+def batch(
+    path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Validate and list tasks offline."
+    ),
+    limit: int | None = typer.Option(None, min=1, help="Run only the first N tasks."),
+    out: Path = Path("runs"),
+    max_repairs: int = typer.Option(3, min=0),
+    timeout: float = typer.Option(15.0, min=0.01),
+):
+    """Run JSONL tasks sequentially with automatic testbenches."""
+    from .batch import load_tasks, run_batch
+
+    try:
+        tasks = load_tasks(path)[:limit]
+        if dry_run:
+            for task in tasks:
+                typer.echo(f"#{task.index} {task.top}")
+            typer.echo(f"{len(tasks)} tasks ready (offline)")
+            return
+        model = LanguageModel()
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    counts = run_batch(
+        tasks, model, out, max_repairs=max_repairs, timeout=timeout, echo=typer.echo
+    )
+    typer.echo(json.dumps(counts))
+    if counts["passed"] != len(tasks):
+        raise typer.Exit(1)
+
+
+@app.command()
 def replay(directory: Annotated[Path, typer.Argument()] = Path("runs")):
     """Read a single run directory or the latest completed run under a root."""
     path = directory / "events.jsonl"

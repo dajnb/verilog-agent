@@ -183,6 +183,22 @@ verilog-agent run --spec spec.txt --top my_module --tb smoke.v --tb regression.v
 - MVP 将多个模块合并成单文件 RTL，限制预处理指令、初始块和多数系统任务。仅使用可信测试台。示例见 [examples](src/verilog_agent/examples)。仿真结论受测试覆盖范围限制。
 - 每个 EDA 子进程默认限时 15 秒。工具缺失或超时返回 `tool_error`。无效补丁、重复候选和重新规划都消耗修复预算。非通过状态返回非零退出码。
 
+## 批量输入
+
+[ScaleBench 15 题](benchmarks/scalebench15/tasks.jsonl) 取自 [CorrectRTL 的固定版本](https://github.com/hkust-zhiyao/CorrectRTL/tree/83667827dd84b8b08a603dbc53d94ac2953b4779/ScaleBench)，沿用官方题号。仅导入原始题面和顶层模块名，保留 [MIT 许可](benchmarks/scalebench15/LICENSE)。每道题的 `spec` 已按上游清单的 SHA-256 校验。该子集全部为时序题。
+
+在仓库根目录运行，第一条命令离线检查输入，后两条会调用配置的模型。
+
+```bash
+verilog-agent batch benchmarks/scalebench15/tasks.jsonl --dry-run
+verilog-agent batch benchmarks/scalebench15/tasks.jsonl --limit 1
+verilog-agent batch benchmarks/scalebench15/tasks.jsonl
+```
+
+自定义输入用 UTF-8 JSONL，每行一个对象，包含唯一非负整数 `index`、顶层模块名 `top` 和完整需求 `spec`。程序先校验整个文件，再按顺序执行所选题目。每次启动都是新批次，`--limit 1` 只运行第一题。
+
+每题独立执行 `run --auto-tb` 流程，支持 `--max-repairs` 和 `--timeout`。每题结束更新 `runs/batch-*/summary.json`，记录状态、原因及运行目录。单题失败后继续，全部通过时退出码为 0。这里的 `passed` 表示通过 Agent 内部验证，尚未与 ScaleBench 隐藏参考实现做形式化等价检查。
+
 ## 第四阶段修复决策与回滚
 
 [repair.py](src/verilog_agent/repair.py) 在单次任务内维护诊断、候选版本和修复历史。使用相同的测试台和向量比较每次修改。
