@@ -15,6 +15,18 @@ class Spec(Record):
     ir: SemanticIR | None = None
     requirements: dict | None = None
 
+    def answers(self):
+        return {
+            key: choice
+            for key, choice in (self.requirements or {}).get("decisions", {}).items()
+            if choice.get("source") == "answer"
+        }
+
+    def interface(self):
+        if self.ir:
+            return self.ir.model_dump(include={"module", "ports", "arithmetic", "timing"})
+        return self.model_dump(include={"ports", "widths", "signedness", "timing"})
+
     @classmethod
     def from_ir(cls, ir: SemanticIR):
         return cls(

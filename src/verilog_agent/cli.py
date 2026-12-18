@@ -183,16 +183,21 @@ def replay(directory: Annotated[Path, typer.Argument()] = Path("runs")):
 @app.command()
 def extract(
     task: Annotated[str | None, typer.Argument()] = None,
+    source_only: bool = typer.Option(
+        False, "--source-only", help="Preview run's V4 clauses offline."
+    ),
     resume: Path | None = None,
     answers: Path | None = None,
     out: Path = Path("runs"),
 ):
-    """Extract a V3 requirements plan, or supply a JSON answer object to a saved plan."""
+    """Extract V3 with the model, preview source clauses offline, or resume a saved plan."""
     from uuid import uuid4
 
     from .agent import save
     from .semantic_ir.plan import plan, resolve
 
+    if source_only and (resume or answers):
+        raise typer.BadParameter("--source-only requires plain task text")
     if bool(task) == bool(resume):
         raise typer.BadParameter("Provide task text or --resume semantic_ir.json")
     directory = out / uuid4().hex[:12]
@@ -206,6 +211,13 @@ def extract(
             display(record)
 
     try:
+        if source_only:
+            from .semantic_ir.source import source_document
+
+            path = directory / "requirements.json"
+            save(path, source_document(task))
+            typer.echo(str(path))
+            return
         if resume:
             document = json.loads(resume.read_text())
         else:

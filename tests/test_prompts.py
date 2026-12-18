@@ -10,6 +10,7 @@ from verilog_agent.prompts import EXAMPLES, TASKS, VERSION, render
 from verilog_agent.routing import Judgment
 from verilog_agent.semantic_ir.plan import Constraint
 from verilog_agent.semantic_ir.schema import Edit
+from verilog_agent.semantic_ir.source import Match
 from verilog_agent.verification import Binding
 from verilog_agent.verification_planner import Vector, Witness
 
@@ -33,6 +34,7 @@ def test_stage_examples_and_no_benchmark_answers():
 def test_structured_examples_match_stage_schemas():
     schemas = {
         "Projection": Constraint,
+        "Alignment": Match,
         "Corrections": Edit,
         "RouteReview": Judgment,
         "Suite": Vector,

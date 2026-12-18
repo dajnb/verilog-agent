@@ -4,7 +4,7 @@ import os
 
 from .examples import EXAMPLES
 
-VERSION = "rtl-v2"
+VERSION = "rtl-v3"
 TIMING = """For clocked logic, evaluate all RHS from pre-edge values and commit simultaneously.
 State reset does not imply output reset. A register without reset samples its RHS even during state reset.
 Check Boolean grouping and preserve the stated scope of each negation. When a state is unreachable,
@@ -32,7 +32,7 @@ Do not infer a reset from load. Report reset attributes only for a reset that ac
 TASKS = {
     "Inventory": """提取互不重复、可检查的硬件约束。summary 用中文，evidence 逐字连续引用原文。
 覆盖完整接口、参数、时钟、复位、每个行为及验证要求。条件、结果和优先级保留在一起。
-同义项合并，保留独立否定和边界。忽略标题、用途、示例引导。接口可按相关端口分组。
+同义项合并，保留独立否定和边界。禁止按条数拆分，禁止把常见做法、默认值或推论写成用户需求。忽略标题、用途、示例引导。接口可按相关端口分组。
 不要单独提取标点、名称、句子前半段。逐条核对引文，保留反引号和大小写。""",
     "Projection": """对 requirements 的每个编号至少映射一次，严格使用原编号。name 全局唯一，英文 snake_case。
 每项 evidence 必须逐字摘自该编号的 evidence。重复描述也必须分别映射，使用不同的具体名称。
@@ -69,12 +69,23 @@ Apply signed arithmetic to operands separately from port declarations. Keep priv
 Optional rtl_references are examples only. Adapt useful logic to the task. Never import their
 module headers, interfaces, widths, resets or behavior that the user did not request.
 Use nonblocking updates for registers. Read pre-edge values. Follow explicit per-output reset and timing details.
-No markdown, directives, initial blocks, delays or testbench. Report implemented integer IDs.
+No markdown, directives, initial blocks, delays or testbench. Leave implemented_ids empty. Use task and explicit answers as authority.
 Report unresolved only for actual blocking contradictions. Prefer simple, readable RTL, one statement per line.""",
     "CodeReview": """Be concise. Maximum 3 issues, each under 35 words. Never include a reasoning transcript.
-Check the actual RTL against the task and fixed interface. Check widths, arithmetic, bit order,
+Check RTL independently against the complete task, fixed interface and explicit user answers.
+Check for unrequested ports and behavior. Never treat unspecified implementation choices as defects. Check widths, arithmetic, bit order,
 update priority, per-output timing, boundaries and dependencies. Report only concrete functional mismatches
 with a failing input or specification clause. Style is a warning. Return empty arrays for correct code.""",
+    "Alignment": """Compare numbered RTL with the complete original task and explicit user answers.
+Return one match for every supplied id, exactly once. Check ALL conditions in each clause together.
+Cite 1-based executable or declaration line numbers for satisfied. Give a short concrete reason.
+For an explicit absence such as no clock, cite the complete interface and relevant logic.
+Use review_only for paths under /verification/ evaluated by a testbench, never for required RTL behavior.
+Use missing for omitted explicit behavior, contradicted for a direct mismatch, ambiguous for uncertain intent.
+For imported summaries first check entailment by the original text, even if the quote is real.
+Mark unsupported for invented behavior and duplicate for redundant imported claims. Never treat an imported
+claim as evidence for a source requirement. Always keep source and imported IDs separate.
+No design suggestions. Never require conventional defaults or new ports.""",
     "Suite": """Plan compact black-box tests. Cover every integer requirement ID. Group jointly exercised IDs
 in cases. Put only structural, descriptive or non-observable items in review_only. The two sets must be
 disjoint. Check their UNION against all IDs including the last. Never put all IDs in review_only.

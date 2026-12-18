@@ -80,14 +80,12 @@ def ordered(plan, top, hierarchical):
 
 def context(state, budget=24000):
     spec = state["spec"]
-    doc = spec.requirements or {}
     data = {
         "task": state["task"],
         "top": state["top"],
         "mode": state["mode"],
-        "interface": spec.ir.model_dump() if spec.ir else spec.model_dump(exclude={"requirements"}),
-        "requirements": [(r["id"], r["summary"]) for r in doc.get("requirements", [])],
-        "decisions": doc.get("decisions", {}),
+        "interface": spec.interface(),
+        "decisions": spec.answers(),
         "design": state["plan"].model_dump(),
         "hints": [],
     }
@@ -112,14 +110,11 @@ def with_references(state, block, budget=24000):
         return data
     spec = state["spec"]
     if len(state["plan"].blocks) == 1:
-        pieces = [
-            state["task"], spec.function, block.responsibility,
-            state["plan"].datapath, state["plan"].control_and_timing,
-            *(summary for _, summary in data["requirements"]),
-        ]
+        query = state["task"]
     else:
-        pieces = [block.name, block.responsibility, block.interface]
-    query = "\n".join(dict.fromkeys(pieces))
+        query = f"{block.name} {block.responsibility} {block.interface}"
+    if data["decisions"]:
+        query += "\n" + json.dumps(data["decisions"], ensure_ascii=False)
     refs = []
     for hit in search(query, spec):
         trial = {**data, "rtl_references": [*refs, hit]}
@@ -131,7 +126,7 @@ def with_references(state, block, budget=24000):
 
 
 def audit_code(model, context_data, files, emit):
-    data = {k: v for k, v in context_data.items() if k != "hints"}
+    data = {k: context_data[k] for k in ("task", "top", "decisions")}
     result = model.ask(
         CodeReview,
         prompt_for("CodeReview"),
@@ -176,8 +171,8 @@ def workflow(model, emit):
             prompt_for("DesignPlan", mode=mode),
             task=state["task"],
             top=top,
-            interface=state["spec"].ir.model_dump() if state["spec"].ir else None,
-            decisions=(state["spec"].requirements or {}).get("decisions", {}),
+            interface=state["spec"].interface(),
+            decisions=state["spec"].answers(),
             repair_feedback=state.get("repair_feedback"),
         )
         if mode == "adaptive":
@@ -228,7 +223,6 @@ def workflow(model, emit):
             emit(
                 "generate",
                 module=block.name,
-                ids=result.implemented_ids,
                 assumptions=result.assumptions,
                 unresolved=result.unresolved,
             )

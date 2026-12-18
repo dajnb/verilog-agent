@@ -67,20 +67,8 @@ def matches(pattern, text):
 
 
 def extract_features(task, spec):
-    doc = spec.requirements or {}
-    facts = {}
+    facts = {key: choice["value"] for key, choice in spec.answers().items()}
     conflicts = []
-    for category in (
-        "module",
-        "features",
-        "behavior",
-        "parameters",
-        "clock_domains",
-        "cdc",
-        "decisions",
-    ):
-        for key, field in doc.get(category, {}).items():
-            facts[key] = field["value"]
     ports = (
         len(spec.ir.ports)
         if spec.ir
@@ -89,7 +77,6 @@ def extract_features(task, spec):
         )
     )
     features = {
-        "requirement_count": len(doc.get("requirements", [])),
         "port_count": ports,
         "sequential": spec.timing == "sequential",
     }
@@ -119,9 +106,7 @@ def extract_features(task, spec):
 
 
 def breakdown(features):
-    count = features["requirement_count"]
     return {
-        "requirements": int(count >= 10) + int(count >= 20),
         "interface": int(features["port_count"] > 6),
         **{key: weight * int(features[key]) for key, weight in WEIGHTS.items()},
     }

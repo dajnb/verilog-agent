@@ -77,11 +77,12 @@ def auxiliary(text):
     )
 
 
-def source_units(task):
+def source_units(task, *, compact=False):
     # Keep module headers and wrapped English sentences intact, including original whitespace.
     def prose(block):
+        separator = r"[。；]+" if compact else r"[，。；、]+"
         for part in re.split(
-            r"[，。；、]+|(?<=[.!?])\s+|\n\s*\n|\n(?=\s*(?:[-*#]|```|\d+[.)]|[一-鿿]))"
+            separator + r"|(?<=[.!?])\s+|\n\s*\n|\n(?=\s*(?:[-*#]|```|\d+[.)]|[一-鿿]))"
             r"|(?<=:)\n|(?<=```)\w*\n",
             block,
         ):
@@ -100,7 +101,7 @@ def inventory(task, ask):
     if not task.strip():
         raise ValueError("请输入硬件需求")
     result = ask(Inventory, prompt_for("Inventory"), task=task)
-    clauses = list(source_units(task))
+    clauses = list(source_units(task, compact=True))
     notes = [s for s in clauses if auxiliary(s)]
     items = []
     for item in result.items:

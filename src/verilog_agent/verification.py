@@ -394,14 +394,14 @@ class VerificationExecutor:
             stage="oracle", kind="conflict", message=f"{error.stage}: {error.message}"
         )
 
-    def check_coverage(self, model, task, source, folder):
+    def check_coverage(self, model, task, source, folder, alignment=None):
         cases = simulation_coverage(
             self.plan, self.vectors, (folder / f"{self.stage}.log").read_text()
         )
         self.quality.update(status="simulated", round=folder.name)
         self._record_quality(self.quality)
         netlist = json.loads((folder / "netlist.json").read_text())
-        evidence = coverage(model, task, self.spec, source, cases, netlist, self.top)
+        evidence = coverage(model, task, self.spec, source, cases, netlist, self.top, alignment)
         evidence["witness_steps"] = self.quality["witnesses"]
         for path in (folder, self.directory):
             (path / "coverage.json").write_text(
@@ -570,11 +570,19 @@ def trace_bindings(model, task, lines, requirements, retry=False):
     return bindings
 
 
-def coverage(model, task, spec, source, cases, netlist, top):
+def coverage(model, task, spec, source, cases, netlist, top, alignment=None):
     lines = source.splitlines()
     requirements = spec.requirements["requirements"]
     summaries = {r["id"]: r["summary"] for r in requirements}
-    bindings = trace_bindings(model, task, lines, summaries)
+    if alignment is None:
+        bindings = trace_bindings(model, task, lines, summaries)
+    else:
+        # Reuse validated source citations. Imported summaries cannot grant coverage.
+        bindings = {
+            row["id"]: row["lines"]
+            for row in alignment["checks"]
+            if not row["advisory"] and row["status"] == "satisfied"
+        }
     # Only recheck missing source evidence for exercised behavior. A failed
     # netlist check still overrides any cited line, including on the retry.
     missing = {

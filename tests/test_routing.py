@@ -26,10 +26,11 @@ def test_thresholds():
     )
 
 
-@pytest.mark.parametrize("count,weight", [(9, 0), (10, 1), (19, 1), (20, 2)])
-def test_requirement_bands(count, weight):
+@pytest.mark.parametrize("count", [0, 9, 10, 19, 20, 50])
+def test_atom_count_never_changes_route(count):
     decision = decide("计数", spec(count, ports="a b c d e f"))
-    assert decision.score_breakdown["requirements"] == weight
+    assert decision.score == 1 and decision.mode == "direct"
+    assert "requirement_count" not in decision.features
     assert decision.score_breakdown["interface"] == 0
 
 
@@ -40,7 +41,7 @@ def test_all_features_and_no_extra_call():
         spec(25, ports="a b c d e f g"),
         ask,
     )
-    assert decision.score == sum(decision.score_breakdown.values()) == 20
+    assert decision.score == sum(decision.score_breakdown.values()) == 18
     assert decision.complexity == "advanced"
     assert decision.mode == "hierarchical"
     ask.assert_not_called()
@@ -53,7 +54,7 @@ def test_ir_facts_and_decisions():
         decisions={"clock_count": {"value": 2, "source": "answer"}},
     )
     decision = decide("控制器", data)
-    assert decision.features["fsm"] and decision.features["datapath"]
+    assert not decision.features["fsm"] and not decision.features["datapath"]
     assert decision.overrides == ("cdc",)
     assert decision.complexity == "advanced"
 
@@ -81,7 +82,7 @@ def test_semantic_review_changes_level_once():
 def test_missing_info_and_conflicts():
     ask = Mock(return_value=RouteReview(judgments=()))
     assert decide("逻辑", spec(timing="unknown"), ask).triggers == ("missing_info",)
-    result = decide("FIFO", spec(features={"memory": {"value": False}}), ask)
+    result = decide("FIFO", spec(decisions={"memory": {"value": False, "source": "answer"}}), ask)
     assert result.triggers == ("conflict",)
     assert ask.call_count == 2
 

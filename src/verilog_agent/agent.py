@@ -176,11 +176,12 @@ def run(
             else:
                 error = executor.verify(folder)
             review_warning = False
-            if not error and state:
+            if not error and (state or hasattr(model, "align")):
+                review_input = {"task": task, "top": top, "decisions": spec.answers()}
                 report = (
                     state["review"]
-                    if method != "patch"
-                    else audit_code(model, state["context"], {"candidate": source}, emit)
+                    if state and method != "patch"
+                    else audit_code(model, review_input, {"candidate": source}, emit)
                 )
                 save(folder / "code_review.json", report.model_dump())
                 if report.errors and executor.cycle_based:
@@ -191,7 +192,32 @@ def run(
                     error = Diagnostic(
                         stage="code_review", kind="logic", message=" ".join(report.errors)
                     )
-            if not error and auto_tb and not executor.check_coverage(model, task, source, folder):
+            # Only audit viable candidates. An interpretation dispute must never trigger a patch.
+            alignment = None
+            if not error and hasattr(model, "align"):
+                try:
+                    alignment = model.align(task, spec, source)
+                except (ValueError, RuntimeError) as exc:
+                    alignment = {"error": str(exc), "needs_review": []}
+                for path in (folder, directory):
+                    save(path / "requirement_alignment.json", alignment)
+                emit(
+                    "requirement_alignment",
+                    needs_review=alignment["needs_review"],
+                    error=alignment.get("error"),
+                    advisory_error=alignment.get("advisory_error"),
+                    file="requirement_alignment.json",
+                )
+                if "error" in alignment or alignment["needs_review"]:
+                    reason = alignment.get("error", "requirement_dispute")
+                    issue = Diagnostic(stage="alignment", kind="evidence", message=reason)
+                    repairs.record(current, method, source, issue, "stop")
+                    return finish("inconclusive", reason)
+            if (
+                not error
+                and auto_tb
+                and not executor.check_coverage(model, task, source, folder, alignment)
+            ):
                 error = Diagnostic(stage="coverage", kind="evidence", message="coverage_gap")
             if not error:
                 repairs.record(current, method, source, None, "passed")

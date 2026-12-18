@@ -9,24 +9,23 @@ from .generation import DesignPlan, Generated
 from .models import Candidate, Patch, Spec
 from .prompts import render as prompt_for
 from .semantic_ir import Corrections, SemanticIR, extract
-from .semantic_ir.plan import Inventory, Projection, plan, resolve
+from .semantic_ir.plan import Inventory, Projection
 from .semantic_ir.review import Review
+from .semantic_ir.source import Alignment, compare, source_document
 from .verification import Trace
 from .verification_planner import CycleAudit, CycleSuite, IndependentReview, Suite
 
 
 class LanguageModel:
-    """OpenAI-compatible chat endpoint with JSON schema-constrained responses."""
+    """OpenAI-compatible client. Validate every response locally with Pydantic."""
 
     def __init__(self, requirements=None):
         self.requirements = requirements
         config = {**dotenv_values(".env", interpolate=False), **os.environ}
         key = config.get("LLM_API_KEY")
         if key:
-            url = config.get("LLM_BASE_URL")
-            self.model = config.get("LLM_MODEL_ID") or "qwen3.7-plus"
-            if not url:
-                raise ValueError("Set LLM_BASE_URL with LLM_API_KEY")
+            url = config.get("LLM_BASE_URL") or "https://api.deepseek.com"
+            self.model = config.get("LLM_MODEL_ID") or "deepseek-flash"
         else:
             key = config.get("OPENAI_API_KEY")
             if not key:
@@ -38,18 +37,29 @@ class LanguageModel:
 
     def ask(self, schema, instruction, **inputs):
         request = {"name": schema.__name__, "strict": True, "schema": schema.model_json_schema()}
+        response_format = {"type": "json_schema", "json_schema": request}
+        extra = None
+        host = self.client.base_url.host
+        if host == "api.deepseek.com":
+            # The official API exposes JSON mode. Supply the schema in the prompt.
+            response_format = {"type": "json_object"}
+            instruction += (
+                "\nReturn exactly one JSON object matching this schema, without fences:\n"
+                + json.dumps(request["schema"], ensure_ascii=False, separators=(",", ":"))
+            )
+            extra = {"thinking": {"type": "disabled"}}
+        elif host.endswith(".aliyuncs.com") and self.model.startswith("qwen3"):
+            extra = {"enable_thinking": False}
         try:
             answer = self.client.chat.completions.create(
                 model=self.model,
                 temperature=0,
-                extra_body={"enable_thinking": False}
-                if self.client.base_url.host.endswith(".aliyuncs.com")
-                and self.model.startswith("qwen3")
-                else None,
+                extra_body=extra,
                 max_tokens=4096
                 if schema
                 in (
                     SemanticIR,
+                    Alignment,
                     Corrections,
                     Inventory,
                     Projection,
@@ -67,7 +77,7 @@ class LanguageModel:
                     {"role": "system", "content": instruction},
                     {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
                 ],
-                response_format={"type": "json_schema", "json_schema": request},
+                response_format=response_format,
             )
             return schema.model_validate_json(answer.choices[0].message.content or "")
         except (OpenAIError, ValidationError, IndexError) as exc:
@@ -80,31 +90,26 @@ class LanguageModel:
             ) from None
 
     def parse(self, task, emit=lambda *args, **kwargs: None):
-        if self.requirements is None:
-            requirements = resolve(plan(task, self.ask, emit), {})
-        else:
-            if self.requirements.get("task", "").strip() != task.strip():
-                raise ValueError("任务与需求文件不匹配")
-            answers = {
-                k: v["value"]
-                for k, v in self.requirements["decisions"].items()
-                if v["source"] == "answer"
-            }
-            requirements = resolve(self.requirements, answers)
-        emit("requirements", document=requirements)
-        if requirements["warnings"]:
-            emit("requirement_warnings", count=len(requirements["warnings"]), file="requirements.json")
-        if requirements["status"] == "incomplete":
-            raise ValueError(" | ".join(requirements["blockers"]) + ", inspect requirements.json")
-        spec = Spec.from_ir(extract(task, self.ask, emit))
-        return spec.model_copy(update={"requirements": requirements})
+        document = source_document(task, self.requirements)
+        emit("requirements", document=document)
+        facts = task
+        if document["decisions"]:
+            facts += "\nUser clarifications: " + json.dumps(
+                document["decisions"], ensure_ascii=False
+            )
+        spec = Spec.from_ir(extract(facts, self.ask, emit))
+        return spec.model_copy(update={"requirements": document})
+
+    def align(self, task, spec, source):
+        return compare(self.ask, task, spec.requirements, source, self.requirements)
 
     def generate(self, task, spec, hints):
         result = self.ask(
             Candidate,
             prompt_for("Candidate"),
             task=task,
-            spec=spec.model_dump(),
+            interface=spec.interface(),
+            answers=spec.answers(),
             hints=hints,
         )
         return result.rtl
@@ -114,7 +119,8 @@ class LanguageModel:
             Patch,
             prompt_for("Patch"),
             task=task,
-            spec=spec.model_dump(),
+            interface=spec.interface(),
+            answers=spec.answers(),
             diagnostic=diagnostic.model_dump(),
             source=source,
             reference_fix=hints,

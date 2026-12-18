@@ -140,7 +140,7 @@ def test_many_facts_do_not_force_submodules():
     spec = (
         Demo().parse("accumulate").model_copy(update={"requirements": {"requirements": [{}] * 25}})
     )
-    assert route("饱和累加器", spec) == "medium"
+    assert route("饱和累加器", spec) == "simple"
     assert route("同步FIFO设计", spec) == "medium"
 
 

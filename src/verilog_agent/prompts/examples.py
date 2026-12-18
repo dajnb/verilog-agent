@@ -123,10 +123,12 @@ EXAMPLES = {
             "The register holds when take=0. No latch error.",
             "Demanding an explicit else assignment.",
         ),
+    ),
+    "Alignment": (
         (
-            "A valid bit is cleared on reset. The data register is unspecified until valid.",
-            "Check valid on reset. Do not require a data reset unless specified.",
-            "Treating an unspecified data reset as a functional mismatch.",
+            "Task: accumulate on enable. Imported id 7: saturate on overflow.",
+            '{"id":7,"status":"unsupported","lines":[],"reason":"No saturation policy specified."}',
+            "Marking saturation missing and changing the accumulator.",
         ),
     ),
     "Suite": (

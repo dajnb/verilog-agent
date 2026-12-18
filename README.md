@@ -50,7 +50,7 @@ verilog-agent rag "8N1 UART 带 FIFO 波特率分频" --limit 3
 
 **数据来源**　[ScaleBench 固定版本清单](https://github.com/hkust-zhiyao/CorrectRTL/blob/83667827dd84b8b08a603dbc53d94ac2953b4779/ScaleBench/data/manifest.csv) 提供 `is_sequential`。本项目根据 152 个时序题名人工归纳 [20 个主主题](knowledge/topic_map.csv)，每题仅列一个主主题，附[上游许可](benchmarks/scalebench15/LICENSE)。[125 种独立编写的逻辑模式](knowledge/patterns.py) 各生成四个复位版本，共 [500 条记录](src/verilog_agent/knowledge/rtl.jsonl)。每条带可单独编译的示例模块，便于检查。未收录测试题的参考实现、题面或官方评分脚本。运行时不会根据题号查找答案。
 
-**生成路径**　`run` 和 `batch` 在 LangGraph 的生成节点默认调用[本地检索](src/verilog_agent/rtl_rag.py)。单模块查询合并原文、需求摘要、功能和设计计划，多模块按当前目标模块职责查询。中英文标签与描述按逻辑模式建索引，使用 BM25Plus、IDF 加权标签余弦和主题匹配打分，结合 Semantic IR 中的时钟、复位和运算符号筛选。[向量检索](src/verilog_agent/dense_rag.py) 在相同的兼容候选集上按余弦相似度取前十。混合分数由 65% 稀疏分数和 35% 向量分数组成，缺失分量按零计。仅向量召回的结果要求余弦相似度至少 0.50。分数用于同一次查询内排序，不代表正确概率。
+**生成路径**　`run` 和 `batch` 在 LangGraph 的生成节点默认调用[本地检索](src/verilog_agent/rtl_rag.py)。单模块查询使用完整原文和用户明确答复，多模块按当前目标模块职责和接口查询。中英文标签与描述按逻辑模式建索引，使用 BM25Plus、IDF 加权标签余弦和主题匹配打分，结合 Semantic IR 中的时钟、复位和运算符号筛选。[向量检索](src/verilog_agent/dense_rag.py) 在相同的兼容候选集上按余弦相似度取前十。混合分数由 65% 稀疏分数和 35% 向量分数组成，缺失分量按零计。仅向量召回的结果要求余弦相似度至少 0.50。分数用于同一次查询内排序，不代表正确概率。
 
 每个模式最多取一个版本，兼顾多个主题，每次生成最多附加三条 `rtl_references`。保留 24,000 字节上下文上限，空间不足时整条舍弃。示例只参与生成，审查与测试继续使用原需求。可在 `events.jsonl` 的 `rtl_rag` 事件查看检索模式、实际选中的 ID 和分数。设置环境变量 `VERILOG_AGENT_RAG=0` 可关闭该注入，原有五条提示检索与静态 few-shot 开关独立。离线 `demo` 仍展示原先的修复流程。
 
@@ -88,14 +88,14 @@ pytest -q tests/test_rtl_rag.py tests/test_dense_rag.py
 
 `verilog-agent demo --max-repairs 0` 可演示修复预算耗尽，预期非零退出。`--diagnostic-only` 保留首轮检索，关闭修复阶段的重新检索。模型替身的结果仅用于检查流程，测量检索收益时应使用真实模型和独立任务集。
 
-## 使用阿里云 qwen3.7-plus
+## 使用 DeepSeek Flash
 
-`run` 默认使用 `qwen3.7-plus`，通过 OpenAI 兼容接口调用阿里云模型。请在运行目录创建 `.env`，填入自己的密钥和工作空间地址。模型名和超时可省略。同名环境变量优先。
+[DeepSeek 官方接口](https://api-docs.deepseek.com/) 使用 `deepseek-flash` 调用 DeepSeek-V4.1-Flash-1214。该名称是服务端别名，后续可能随官方版本更新。客户端使用 OpenAI 兼容接口、关闭思考模式，以 JSON 模式请求并在本地用 Pydantic 校验。请在运行目录创建 `.env`，仅密钥必填。同名环境变量优先，切换供应商时请同时检查地址、模型名和密钥。密钥请勿提交到版本库。
 
 ```dotenv
 LLM_API_KEY=your-api-key
-LLM_BASE_URL=https://<workspace-id>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
-LLM_MODEL_ID=qwen3.7-plus
+LLM_BASE_URL=https://api.deepseek.com
+LLM_MODEL_ID=deepseek-flash
 LLM_TIMEOUT=60
 ```
 
@@ -123,6 +123,21 @@ verilog-agent run
 
 `--seed` 让模型从已有候选开始修复。省略该参数时从规格生成，首轮通过即可结束。真实模型可能生成无效或重复补丁，运行结果以验证轨迹为准。
 
+## 原文驱动的需求处理
+
+`run` 和 `batch` 默认走 [V4 原文核对流程](src/verilog_agent/semantic_ir/source.py)。可离线预览与运行时相同的分句结果。下列命令仅输出 `requirements.json` 的路径，不会调用模型。
+
+```bash
+verilog-agent extract --source-only '使能时，累加输入，溢出时饱和。否则保持。'
+```
+
+1. 在 `requirements.json` 保存完整原文，按完整语句和模块声明编号。中文逗号和顿号两侧的条件、结果保留在一起。重复原句只编号一次。上述示例得到两项。
+2. 单独从原文和明确答复提取并校验端口、位宽、符号和时序。生成、重规划和补丁均读取原文。旧分解摘要与未确认的默认值不进入这些请求。测试规划读取原文及其编号，看不到候选 RTL。
+3. 模型直接对照原文和用户答复审查 RTL。通过工具验证和审查门槛后，独立核对每个原文编号，记录对应的 RTL 行号与理由。自动测试的覆盖报告复用该证据。
+4. `requirement_alignment.json` 的 `checks` 保存逐条结论。原文核对有争议或返回无效证据时，输出 `inconclusive`，保留候选供复查，不据此改写 RTL。此核对依赖模型判断，不能证明逻辑正确。
+
+通过 `--requirements` 加载同一任务的旧 V2/V3 文件时，仅采用标记为 `answer` 的明确答复。无原文依据或重复的条目记入 `ignored`。有引文的旧摘要另发一次独立核对请求，标记为 `advisory`，即使核对失败也不改变主流程结论。V4 文件可以复用，原文编号会重新计算。
+
 ## 第一阶段代码生成
 
 配置模型后，使用以下命令运行饱和累加器示例。测试台检查异步复位、使能保持、恰好到达 255 和溢出饱和。
@@ -133,7 +148,7 @@ verilog-agent run --top sat_acc8 --spec "$examples/sat_acc8.txt" --tb "$examples
 verilog-agent replay
 ```
 
-不带 `--seed` 的模型运行由 [generation.py](src/verilog_agent/generation.py) 中的 LangGraph 工作流生成首版 RTL。[混合路由](src/verilog_agent/routing.py) 读取原文、Semantic IR 和澄清决策，按 10 个维度计分。原子需求 10 至 19 条计 1 分，20 条及以上计 2 分。端口超过 6 个、时序逻辑、参数化各 1 分。状态机、存储、多级运算、通信协议各 2 分。模块依赖 3 分，跨时钟域 4 分。
+不带 `--seed` 的模型运行由 [generation.py](src/verilog_agent/generation.py) 中的 LangGraph 工作流生成首版 RTL。[混合路由](src/verilog_agent/routing.py) 读取原文、Semantic IR 和明确答复，按 9 个维度计分。需求条数不计分。端口超过 6 个、时序逻辑、参数化各 1 分。状态机、存储、多级运算、通信协议各 2 分。模块依赖 3 分，跨时钟域 4 分。
 
 | 得分 | 复杂度 | 默认策略 |
 |---|---|---|
@@ -146,7 +161,7 @@ verilog-agent replay
 
 在 `runs/<id>/routing.json` 查看特征、分项得分、初分、复核触发条件、修正引文、回退原因和最终路由。该文件在规划前写入。离线 `demo` 和带 `--seed` 的修复跳过生成路由。
 
-构造上下文时保留原文、接口、需求摘要、澄清决策和计划，再填入去重的检索提示。基础上下文预算为 24,000 个 UTF-8 字节，必需内容超限会停止。这个预算不包括提示词和依赖接口。
+构造上下文时保留原文、接口与时序、明确答复和计划，再填入去重的检索提示。基础上下文预算为 24,000 个 UTF-8 字节，必需内容超限会停止。这个预算不包括提示词和依赖接口。
 
 在 `runs/<id>/` 查看首版计划 `design_plan.json`、各模块 `generated/*.v` 和首版模型审查 `code_review.json`。Yosys 核对已知端口属性，随后执行仿真和综合。工具错误优先处理，工具通过后仍存在的模型审查错误会触发局部修复，警告不阻塞。最终以通过检查的 `verified.v` 为准。
 
@@ -169,7 +184,7 @@ verilog-agent replay
 
 | 职责 | 实现 |
 |---|---|
-| [验证规划](src/verilog_agent/verification_planner.py) | 一次模型调用生成场景、原子需求 ID 映射和输入序列。规划器只读取任务和规格信息。 |
+| [验证规划](src/verilog_agent/verification_planner.py) | 一次模型调用生成场景、原文条目 ID 映射和输入序列。规划器只读取任务和规格信息。 |
 | [参考模型](src/verilog_agent/reference_model.py) | 对识别到的纯符号扩展、零扩展和示例接口的无符号饱和累加器，由 Python 计算期望值。其他组合逻辑使用模型复算。通用单时钟任务使用[逐拍参考模型](src/verilog_agent/cycle_model.py)，日志显示 `reference kind=cycle_models`。 |
 | [验证执行](src/verilog_agent/verification.py) | `VerificationExecutor` 固定测试台，调用 Icarus 和 Yosys，返回诊断和需求覆盖报告。各轮修复重复使用同一组输入和期望输出。 |
 
@@ -192,7 +207,7 @@ verilog-agent replay
 
 | 运行目录中的文件 | 用途 |
 |---|---|
-| `verification_plan.json` | 场景目标、原子需求 ID、仅审查项 |
+| `verification_plan.json` | 场景目标、原文条目 ID、仅审查项 |
 | `vectors.json` | 输入、期望输出及从 1 开始的场景编号 |
 | `verification_quality.json` | 参考模型、复核拒绝记录、补充场景、触发步骤及仿真状态 |
 | `cycle_models.json` | 两份逐拍模型和原始输入片段，追加激励见 `vectors.json` |
@@ -204,7 +219,7 @@ verilog-agent replay
 
 ## 查看 Semantic IR
 
-直接从文本提取 V3 需求，免测试台。命令输出问题、默认值及 JSON 路径。
+独立的 `extract` 命令仍可调用模型提取 V3 详细需求，免测试台。命令输出问题、默认值及 JSON 路径。
 
 ```bash
 verilog-agent extract '设计并验证一个参数化双时钟异步 FIFO，支持反压流控、可编程几乎满/几乎空阈值、溢出/下溢统计和跨时钟域安全同步。'
@@ -214,7 +229,7 @@ verilog-agent extract '设计并验证一个参数化双时钟异步 FIFO，支�
 
 V3 在分解前将完整输入写入 `original_task` 事件。映射和补抽都携带原文。独立审查最多两轮，记录在 `review.rounds` 和 `source_review` 事件。首轮冲突缺少逐字引文时，第二轮会重新核实争议字段。只差空白的引文可以恢复为原文片段。删除唯一映射前，程序检查替代字段是否同组、同值且引文一致，不能安全合并时保留原映射。
 
-查看 `requirements.json` 的 `warnings` 和 `blockers` 可区分告警与阻塞原因。重复建议、保护唯一映射以及部分缺少证据而未采纳的建议会告警。缺少需求映射或仍有未解决的审查问题时，状态为 `incomplete`，停止生成。旧版文件仍可离线恢复，恢复不会重新调用模型审查。
+查看 V3 输出 `semantic_ir.json` 的 `warnings` 和 `blockers` 可区分告警与阻塞原因。重复建议、保护唯一映射以及部分缺少证据而未采纳的建议会告警。缺少需求映射或仍有未解决的审查问题时，V3 状态为 `incomplete`。这只描述旧版分解的完整性。旧版文件仍可离线恢复，恢复不会重新调用模型审查。
 
 未回答时直接输出带 `source=default` 的 `decisions`。可将部分答案保存到 answers.json，例如 `{"depth":64,"data_width":16}`，再执行以下命令，用上一步路径替换示例路径。补充答案可以离线执行，结果另存到新目录。
 
@@ -222,7 +237,7 @@ V3 在分解前将完整输入写入 `original_task` 事件。映射和补抽都
 verilog-agent extract --resume runs/<id>/semantic_ir.json --answers answers.json
 ```
 
-异步 FIFO 默认深度为 16，按已用条目数定义阈值。深度变化时未指定的阈值按两端各留约 1/8 容量计算。默认值属于设计假设。使用 `run --requirements runs/<id>/semantic_ir.json` 配合同一原文的 `--spec` 和测试台，可复用 V2 或 V3 结果；直接运行也会生成 `requirements.json`。后续端口级检查仍使用下面的 V1 规则，V3 可独立输出多时钟需求。
+异步 FIFO 默认深度为 16，按已用条目数定义阈值。深度变化时未指定的阈值按两端各留约 1/8 容量计算。默认值属于设计假设。使用 `run --requirements runs/<id>/semantic_ir.json` 配合同一原文的 `--spec` 和测试台，可复用 V2 或 V3 中用户确认的答复。直接运行也会生成 V4 `requirements.json`。后续端口级检查仍使用下面的 V1 规则，V3 可独立输出多时钟需求。
 
 `run` 在首次检索前用模型抽取模块、端口方向、位宽、声明符号、运算符号、时钟边沿、复位属性、延迟周期及行为边界。通过校验后保存 `runs/<id>/semantic_ir.json`。每项约束包含值、状态和原文证据。明确项为 `explicit`，缺失项为 `unknown`，歧义项为 `ambiguous`。端口声明与运算语义分别记录。
 
@@ -244,7 +259,7 @@ verilog-agent run --spec spec.txt --top my_module --tb smoke.v --tb regression.v
 
 ## 统一 Prompt 与示例
 
-[Prompt 目录](src/verilog_agent/prompts/__init__.py) 集中管理 `rtl-v2` 的 16 个调用阶段。每次请求拼接通用约束、阶段规则和 1～3 条[短示例](src/verilog_agent/prompts/examples.py)。30 条独立示例分别给出输入、正确做法和常见错误，两个 RTL 生成入口共用同一组示例。选择只依赖阶段和验证模式，不查询数据库，也不根据题号选择答案。
+[Prompt 目录](src/verilog_agent/prompts/__init__.py) 集中管理 `rtl-v3` 的 17 个调用阶段。每次请求拼接通用约束、阶段规则和 1～3 条[短示例](src/verilog_agent/prompts/examples.py)。30 条独立示例分别给出输入、正确做法和常见错误，两个 RTL 生成入口共用同一组示例。选择只依赖阶段和验证模式，不查询数据库，也不根据题号选择答案。
 
 ```bash
 # 离线列出阶段，预览生成和验证提示词
