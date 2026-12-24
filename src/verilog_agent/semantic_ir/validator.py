@@ -1,6 +1,7 @@
 import re
 from typing import Literal
 
+from .review import HEADER
 from .schema import Fact, Record, SemanticIR
 
 
@@ -38,6 +39,15 @@ def validate(ir: SemanticIR, task: str) -> list[Issue]:
         flag("INTERFACE", "/ports", "Specify the output interface", "clarify")
     ports = {}
     timing = ir.timing
+    # An English phrase like "output data" can precede a wider ANSI declaration.
+    # Keep the original task intact for evidence checks and non-ANSI specifications.
+    declarations = task
+    for header in HEADER.findall(re.sub(r"//[^\n]*|/\*.*?\*/", " ", task, flags=re.DOTALL)):
+        if ir.module.value and not re.match(rf"\s*module\s+{re.escape(ir.module.value)}\b", header):
+            continue
+        if re.search(r"\b(?:input|output|inout)\b", header):
+            declarations = header
+            break
     for i, port in enumerate(ir.ports):
         base = f"/ports/{i}"
         name = port.name.value
@@ -53,7 +63,7 @@ def validate(ir: SemanticIR, task: str) -> list[Issue]:
             declaration = re.search(
                 r"\b(input|output|inout)\s+(?:(?:reg|wire|logic)\s+)?(?:(signed|unsigned)\s+)?"
                 r"(?:\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*)?" + re.escape(name) + r"\b",
-                task,
+                declarations,
             )
             if declaration:
                 direction, sign, msb, lsb = declaration.groups()

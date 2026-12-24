@@ -1,6 +1,7 @@
 """Bounded, declarative clocked reference models. No execution of generated code."""
 
 import ast
+import keyword
 import operator
 import re
 
@@ -54,6 +55,16 @@ def _literal(match):
 
 def _parse(text, names):
     text = re.sub(r"\b(\d+)'([hHbBdDoO])([\da-fA-F_]+)\b", _literal, text)
+    # Legal RTL identifiers (e.g. "in") can be reserved in the expression parser.
+    # Alias only declared names, then restore them before the normal allowlist check.
+    aliases = {}
+    for name in names:
+        if keyword.iskeyword(name) and re.search(rf"\b{name}\b", text):
+            alias = f"__rtl_{name}"
+            while alias in names or alias in text:
+                alias += "_"
+            aliases[alias] = name
+            text = re.sub(rf"\b{name}\b", alias, text)
     try:
         tree = ast.parse(text.strip(), mode="eval").body
     except (SyntaxError, RecursionError) as exc:
@@ -62,8 +73,10 @@ def _parse(text, names):
         raise ValueError("Cycle expression too complex")
 
     def check(node):
-        if isinstance(node, ast.Name) and node.id in names:
-            return
+        if isinstance(node, ast.Name):
+            node.id = aliases.get(node.id, node.id)
+            if node.id in names:
+                return
         if (
             isinstance(node, ast.Constant)
             and type(node.value) is int

@@ -101,6 +101,12 @@ def test_signal_and_timing_rules():
     assert {"DECL_SIGN", "REFERENCE", "LATENCY", "RESET_RANGE"} <= rules
 
 
+def test_ansi_header_takes_precedence_over_port_mentions_in_prose():
+    task = "The output y is the result.\n" + TASK
+    assert not validate(sample(), task)
+    assert [i.rule for i in validate(sample(16), task)] == ["DECL_WIDTH"]
+
+
 def test_evidence_only_edit_preserves_width():
     data = sample().model_dump(mode="json")
     data["ports"][0]["width"]["evidence"] = "invented"

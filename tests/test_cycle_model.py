@@ -37,6 +37,14 @@ def test_signed_product_and_control_priority():
     ]
 
 
+def test_python_keyword_ports_are_distinct_and_still_checked():
+    ports = {"in": 8, "__rtl_in": 8, "index": 8}
+    machine = Machine(equations("in ^ __rtl_in ^ index"), ports, {"q": 8})
+    assert list(machine.trace([(1, 2, 4)])) == [(7,)]
+    with pytest.raises(ValueError, match="unknown signal"):
+        Machine(equations("in ^ __rtl_in"), {"in": 8}, {"q": 8})
+
+
 @pytest.mark.parametrize(
     "expr",
     [
