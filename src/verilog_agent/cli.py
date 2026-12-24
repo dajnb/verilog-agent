@@ -101,6 +101,7 @@ def demo(
 
 @app.command("run")
 def live(
+    timing_defaults: bool = typer.Option(False, "--timing-defaults/--strict-timing"),
     spec: Annotated[Path, typer.Option(exists=True, dir_okay=False)] = EXAMPLES / "spec.txt",
     top: str = "extend8",
     requirements: Path | None = None,
@@ -116,7 +117,10 @@ def live(
     if not auto_tb and not tb and (spec != EXAMPLES / "spec.txt" or top != "extend8"):
         raise typer.BadParameter("provide --tb or --auto-tb for a custom task")
     try:
-        model = LanguageModel(json.loads(requirements.read_text()) if requirements else None)
+        model = LanguageModel(
+            json.loads(requirements.read_text()) if requirements else None,
+            timing_defaults=timing_defaults,
+        )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(f"LLM: {model.model}")
@@ -141,6 +145,7 @@ def batch(
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Validate and list tasks offline."
     ),
+    timing_defaults: bool = typer.Option(True, "--timing-defaults/--strict-timing"),
     limit: int | None = typer.Option(None, min=1, help="Run only the first N tasks."),
     out: Path = Path("runs"),
     max_repairs: int = typer.Option(3, min=0),
@@ -156,7 +161,7 @@ def batch(
                 typer.echo(f"#{task.index} {task.top}")
             typer.echo(f"{len(tasks)} tasks ready (offline)")
             return
-        model = LanguageModel()
+        model = LanguageModel(timing_defaults=timing_defaults)
     except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     counts = run_batch(

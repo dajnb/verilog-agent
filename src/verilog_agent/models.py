@@ -15,6 +15,21 @@ class Spec(Record):
     ir: SemanticIR | None = None
     requirements: dict | None = None
 
+    timing_defaults: dict[str, str] = Field(default_factory=dict)
+
+    def timing_value(self, name):
+        fact = getattr(self.ir.timing, name)
+        if name in self.timing_defaults and fact.status == "unknown":
+            return self.timing_defaults[name]
+        return fact.value
+
+    def timing_context(self):
+        timing = self.ir.timing.model_dump()
+        for name in self.timing_defaults:
+            if timing[name]["status"] == "unknown":
+                timing[name].update(status="default", value=self.timing_value(name))
+        return timing
+
     def answers(self):
         return {
             key: choice
@@ -24,7 +39,9 @@ class Spec(Record):
 
     def interface(self):
         if self.ir:
-            return self.ir.model_dump(include={"module", "ports", "arithmetic", "timing"})
+            return self.ir.model_dump(include={"module", "ports", "arithmetic"}) | {
+                "timing": self.timing_context()
+            }
         return self.model_dump(include={"ports", "widths", "signedness", "timing"})
 
     @classmethod

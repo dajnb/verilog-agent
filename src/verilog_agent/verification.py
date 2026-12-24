@@ -4,7 +4,6 @@ import json
 import re
 
 from .eda import check_interface, simulate, verify
-from .models import Diagnostic
 from .prompts import render as prompt_for
 from .reference_model import evaluate, observed, probes, select_reference
 from .semantic_ir.schema import Record
@@ -39,7 +38,7 @@ def interface(spec, top):
     clock = None
     if ir.timing.kind.value == "sequential":
         clock = ir.timing.clock.value
-        if not clock or not ir.timing.edge.value:
+        if not clock or not spec.timing_value("edge"):
             raise ValueError("Automatic tests require one clock and its active edge")
     for p in ir.ports:
         name, width = p.name.value, p.width.value
@@ -81,7 +80,7 @@ def render(top, spec, plan, vectors):
     connections = ", ".join(f".{p}({s})" for p, s in names.items())
     lines.extend([f"  {top} dut({connections});", "  initial begin"])
     if clock:
-        active = int(timing.edge.value == "posedge")
+        active = int(spec.timing_value("edge") == "posedge")
         lines.append(f"    {names[clock]} = {1 - active};")
     cases = {row.case for row in vectors.rows}
     required = set(range(1, len(plan.cases) + 1))
@@ -93,11 +92,11 @@ def render(top, spec, plan, vectors):
     if inputs and len({row.inputs for row in vectors.rows}) < 2:
         raise ValueError("Use distinct input stimuli")
     reset = timing.reset.value
-    if clock and reset in inputs and timing.active_level.value:
+    if clock and reset in inputs and spec.timing_value("active_level"):
         reset_index = list(inputs).index(reset)
         if not any(
             len(row.inputs) > reset_index
-            and row.inputs[reset_index] == int(timing.active_level.value == "low")
+            and row.inputs[reset_index] == int(spec.timing_value("active_level") == "low")
             for row in vectors.rows
         ):
             raise ValueError("Release reset after initialization")
@@ -123,11 +122,11 @@ def render(top, spec, plan, vectors):
             )
 
         if clock:
-            if reset in values and timing.active_level.value:
-                asserted = values[reset] == int(timing.active_level.value == "high")
+            if reset in values and spec.timing_value("active_level"):
+                asserted = values[reset] == int(spec.timing_value("active_level") == "high")
                 if i == 1 and not asserted:
                     raise ValueError("Assert reset on the first vector")
-                if asserted and timing.reset_type.value == "asynchronous":
+                if asserted and spec.timing_value("reset_type") == "asynchronous":
                     lines.extend(checks)
             lines.append(f"    {names[clock]} = {active}; #1;")
         lines.extend(checks)
@@ -226,10 +225,10 @@ def startup_checks(top, spec, inputs, outputs, machines):
     reset = timing.reset.value
     if reset is None:
         return []
-    if reset not in inputs or inputs[reset] != 1 or not timing.active_level.value:
+    if reset not in inputs or inputs[reset] != 1 or not spec.timing_value("active_level"):
         raise ValueError("Reset needs a scalar port and known polarity")
-    active = int(timing.edge.value == "posedge")
-    asserted = int(timing.active_level.value == "high")
+    active = int(spec.timing_value("edge") == "posedge")
+    asserted = int(spec.timing_value("active_level") == "high")
     probes = []
     for extreme in (0, 1):
         values = tuple(
@@ -282,7 +281,7 @@ class VerificationExecutor:
         self.timeout, self.emit = timeout, emit
         self.benches = []
         self.startup = []
-        self.cycle_based = False
+        self.model_based = False
         for index, test in enumerate(tests):
             filename = f"tb{index}.v"
             (directory / filename).write_bytes(test.read_bytes())
@@ -295,16 +294,21 @@ class VerificationExecutor:
     def prepare(self, model, task):
         inputs, outputs, clock = interface(self.spec, self.top)
         kind = select_reference(task, self.spec, inputs, outputs)
-        self.cycle_based = bool(clock and kind == "model")
+        self.model_based = kind == "model"
         patterns = probes(kind, self.spec, inputs)
-        if self.cycle_based:
-            kind = "cycle_models"
+        reference = kind
+        if self.model_based:
+            reference = "cycle_models" if clock else "combinational_models"
         feedback = ""
-        quality = {"reference": kind, "rejections": []}
+        quality = {
+            "reference": reference,
+            "on_mismatch": "stop_inconclusive" if self.model_based else "allow_rtl_repair",
+            "rejections": [],
+        }
         self.quality_file = self.directory / "verification_quality.json"
         for attempt in range(2):
             try:
-                if self.cycle_based:
+                if self.model_based and clock:
                     plan, vectors, deferred, checks, equations, machines = plan_cycles(
                         model, task, self.spec, inputs, outputs, feedback
                     )
@@ -319,7 +323,7 @@ class VerificationExecutor:
                         self.startup.append(filename)
                     checks["startup"] = startup
                 else:
-                    plan, stimuli, deferred = plan_tests(
+                    plan, suite, deferred = plan_tests(
                         model,
                         task,
                         self.spec,
@@ -330,17 +334,19 @@ class VerificationExecutor:
                         feedback,
                         list(patterns),
                     )
-                    vectors = evaluate(kind, self.spec, stimuli, inputs, outputs)
-                    if patterns:
+                    if self.model_based:
+                        plan, vectors, checks, equations = review_vectors(
+                            model, task, self.spec, plan, suite, inputs, outputs
+                        )
+                        (self.directory / "combinational_models.json").write_text(
+                            json.dumps(equations, indent=2)
+                        )
+                    else:
+                        vectors = evaluate(kind, self.spec, Vectors(rows=suite.rows), inputs, outputs)
                         plan, vectors, checks = strengthen(
                             kind, self.spec, inputs, outputs, plan, vectors, patterns
                         )
                     bench = render(self.top, self.spec, plan, vectors)
-                    if not patterns:
-                        witnesses = review_vectors(
-                            model, task, self.spec, plan, vectors, inputs, outputs
-                        )
-                        checks = {"witnesses": witnesses, "added": []}
                 if deferred:
                     quality["deferred_to_review"] = deferred
                     self.emit("structural_review", ids=deferred)
@@ -349,7 +355,7 @@ class VerificationExecutor:
                 self._record_quality(quality)
                 self.emit(
                     "verification_quality",
-                    oracle=kind,
+                    oracle=reference,
                     added=len(checks["added"]),
                     witnesses=len(checks["witnesses"]),
                 )
@@ -364,7 +370,7 @@ class VerificationExecutor:
                 self.emit("retry_plan", reason=feedback)
         self.plan, self.vectors = plan, vectors
         self.emit("verification_plan", cases=len(plan.cases), review_only=plan.review_only)
-        self.emit("reference", kind=kind)
+        self.emit("reference", kind=reference)
         self.stage = f"regression{len(self.benches)}" if self.benches else "smoke"
         self.benches.append("auto_tb.v")
         (self.directory / "auto_tb.v").write_text(bench)
@@ -380,18 +386,29 @@ class VerificationExecutor:
         for n, filename in enumerate(self.startup):
             issue = simulate(folder, filename, f"startup{n}", self.timeout, self.emit)
             if issue:
-                return self._conflict(folder, issue)
+                if issue.stage.startswith("compile_"):
+                    return issue
+                if "STARTUP_UNKNOWN" in issue.message or "STARTUP_MISMATCH" in issue.message:
+                    return self._conflict(folder, issue)
+                return issue.model_copy(update={"stage": "testbench"})
         error = verify(folder, self.top, self.benches, self.timeout, self.emit)
-        if self.cycle_based and error and error.stage == self.stage:
-            return self._conflict(folder, error)
+        if error and error.stage == getattr(self, "stage", None):
+            if error.expected is None:
+                return error.model_copy(update={"stage": "testbench"})
+            if self.model_based:
+                return self._conflict(folder, error)
         return error
 
     def _conflict(self, folder, error):
         # Agreement by models from the same provider cannot establish RTL fault.
         self.quality.update(status="inconclusive", round=folder.name, conflict=error.model_dump())
         self._record_quality(self.quality)
-        return Diagnostic(
-            stage="oracle", kind="conflict", message=f"{error.stage}: {error.message}"
+        return error.model_copy(
+            update={
+                "stage": "oracle",
+                "kind": "conflict",
+                "message": f"{error.stage}: {self.quality['reference']} vs RTL: {error.message}",
+            }
         )
 
     def check_coverage(self, model, task, source, folder, alignment=None):

@@ -132,3 +132,83 @@ def test_wrapped_evidence_is_restored_without_accepting_edits_to_text():
     assert ir.function.evidence == task
     assert not validate(ir, task)
     assert any(i.rule == "EVIDENCE" for i in validate(ir, task.replace("constant", "adder")))
+
+
+def clocked_ir(reset="clear", **fields):
+    task = f"module foo(input tick, input {reset}, output reg q); sequential toggle"
+    data = sample().model_dump(mode="json")
+    data["function"] = explicit("toggle")
+    data["ports"] = [
+        {
+            "name": explicit(name),
+            "direction": explicit(direction),
+            "width": explicit(1),
+            "signedness": UNKNOWN,
+        }
+        for name, direction in (("tick", "input"), (reset, "input"), ("q", "output"))
+    ]
+    data["timing"].update(
+        kind=explicit("sequential"), clock=explicit("tick"), reset=explicit(reset), **fields
+    )
+    return task, SemanticIR.model_validate_json(json.dumps(data).replace(TASK, task))
+
+
+@pytest.mark.parametrize(
+    ("reset", "level"), [("clear", "high"), ("clear_n", "low"), ("rstn", "low")]
+)
+def test_defaults_preserve_evidence_and_effective_interface(reset, level):
+    from verilog_agent.llm import LanguageModel
+    from verilog_agent.rtl_rag import constraints
+    from verilog_agent.verification import interface
+
+    task, ir = clocked_ir(reset)
+
+    class Offline:
+        parse = LanguageModel.parse
+        requirements = None
+        timing_defaults = True
+
+        def ask(self, schema, *args, **kwargs):
+            assert schema is SemanticIR
+            return ir
+
+    events = {}
+    spec = Offline().parse(task, lambda key, **kw: events.update({key: kw}))
+    expected = {"edge": "posedge", "active_level": level, "reset_type": "synchronous"}
+    assert spec.ir == ir and spec.timing_defaults == expected
+    assert events["timing_defaults"] == {"source": "default", "values": expected}
+    assert spec.answers() == {}
+    assert interface(spec, "foo") == ({reset: 1}, {"q": 1}, "tick")
+    assert constraints(task, spec) == expected
+    for key, value in expected.items():
+        assert getattr(spec.ir.timing, key).status == "unknown"
+        assert spec.interface()["timing"][key] == {
+            "status": "default",
+            "value": value,
+            "evidence": None,
+        }
+
+
+@pytest.mark.parametrize("extra", ["falling edge", "异步复位", "active low", "dual clock"])
+def test_contrary_evidence_or_multiple_clocks_require_clarification(extra):
+    from verilog_agent.semantic_ir import resolve
+
+    task, ir = clocked_ir()
+    with pytest.raises(Clarification):
+        resolve(task + " " + extra, lambda *a, **kw: ir, lambda *a, **kw: None, allow_defaults=True)
+
+
+def test_defaults_never_replace_explicit_or_ambiguous_fields():
+    from verilog_agent.semantic_ir import resolve
+
+    task, ir = clocked_ir(edge=explicit("negedge"), active_level=explicit("low"))
+    events = {}
+    emit = lambda key, **kw: events.update({key: kw})
+    with pytest.raises(Clarification, match="reset_type"):
+        extract(task, lambda *a, **kw: ir, emit)
+    assert events["clarification"]["suggested"] == {"reset_type": "synchronous"}
+    _, chosen = resolve(task, lambda *a, **kw: ir, emit, allow_defaults=True)
+    assert chosen == {"reset_type": "synchronous"}
+    task, ir = clocked_ir(edge={"value": None, "status": "ambiguous", "evidence": "tick"})
+    with pytest.raises(Clarification, match="edge"):
+        resolve(task, lambda *a, **kw: ir, emit, allow_defaults=True)

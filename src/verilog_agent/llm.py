@@ -8,18 +8,25 @@ from pydantic import ValidationError
 from .generation import DesignPlan, Generated
 from .models import Candidate, Patch, Spec
 from .prompts import render as prompt_for
-from .semantic_ir import Corrections, SemanticIR, extract
+from .semantic_ir import Corrections, SemanticIR, resolve
 from .semantic_ir.plan import Inventory, Projection
 from .semantic_ir.review import Review
 from .semantic_ir.source import Alignment, compare, source_document
 from .verification import Trace
-from .verification_planner import CycleAudit, CycleSuite, IndependentReview, Suite
+from .verification_planner import (
+    CycleAudit,
+    CycleSuite,
+    IndependentReview,
+    LogicSuite,
+    Suite,
+)
 
 
 class LanguageModel:
     """OpenAI-compatible client. Validate every response locally with Pydantic."""
 
-    def __init__(self, requirements=None):
+    def __init__(self, requirements=None, *, timing_defaults=False):
+        self.timing_defaults = timing_defaults
         self.requirements = requirements
         config = {**dotenv_values(".env", interpolate=False), **os.environ}
         key = config.get("LLM_API_KEY")
@@ -68,6 +75,7 @@ class LanguageModel:
                     DesignPlan,
                     Trace,
                     Suite,
+                    LogicSuite,
                     IndependentReview,
                     CycleAudit,
                     CycleSuite,
@@ -97,8 +105,13 @@ class LanguageModel:
             facts += "\nUser clarifications: " + json.dumps(
                 document["decisions"], ensure_ascii=False
             )
-        spec = Spec.from_ir(extract(facts, self.ask, emit))
-        return spec.model_copy(update={"requirements": document})
+        count = document.get("clock_domains", {}).get("clock_count", {}).get("value", 1)
+        ir, defaults = resolve(
+            facts, self.ask, emit, allow_defaults=self.timing_defaults, single_clock=str(count) == "1"
+        )
+        return Spec.from_ir(ir).model_copy(
+            update={"requirements": document, "timing_defaults": defaults}
+        )
 
     def align(self, task, spec, source):
         return compare(self.ask, task, spec.requirements, source, self.requirements)

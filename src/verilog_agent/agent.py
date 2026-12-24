@@ -67,8 +67,13 @@ def run(
     directory = root / uuid4().hex[:12]
     directory.mkdir(parents=True)
     current = 0
+    timing_defaults = {}
 
     def emit(event: str, **fields):
+        if event == "timing_defaults":
+            timing_defaults.update(fields["values"])
+        if event in ("timing_defaults", "clarification"):
+            save(directory / f"{event}.json", fields)
         if event == "route":
             save(directory / "routing.json", fields)
             fields = {key: fields[key] for key in ("complexity", "score", "mode", "review_status")}
@@ -94,6 +99,8 @@ def run(
             "directory": str(directory),
             "best_round": best_round,
         }
+        if timing_defaults:
+            result["timing_defaults"] = timing_defaults
         save(directory / "report.json", result)
         emit("finish", **result)
         return result
@@ -154,8 +161,9 @@ def run(
                 executor.prepare(model, task)
             except ValueError as exc:
                 failure = Diagnostic(stage="oracle", kind="verification", message=str(exc))
-                repairs.record(current, "prepare_tests", None, failure, "stop")
-                if executor.cycle_based:
+                emit("diagnosis", origin=attribute(failure), **failure.model_dump())
+                repairs.record(current, "prepare_tests", source, failure, "stop")
+                if executor.model_based:
                     return finish("inconclusive", str(exc))
                 return finish("error", str(exc))
         while True:
@@ -184,7 +192,7 @@ def run(
                     else audit_code(model, review_input, {"candidate": source}, emit)
                 )
                 save(folder / "code_review.json", report.model_dump())
-                if report.errors and executor.cycle_based:
+                if report.errors and executor.model_based:
                     # A review alone cannot override two executable traces. Coverage still gates acceptance.
                     review_warning = True
                     emit("review_warning", errors=report.errors, action="check_coverage")

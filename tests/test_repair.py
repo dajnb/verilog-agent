@@ -112,6 +112,7 @@ def test_next_patch_uses_restored_source_and_previous_diagnostic(tmp_path):
         "module tb; initial begin #1; $finish; end endmodule",
         "module tb; initial begin syntax error! end endmodule",
         "module wrong_top; endmodule",
+        "module tb; nonexistent_helper helper(); endmodule",
     ],
 )
 def test_bad_bench_does_not_repair_rtl(tmp_path, tb):

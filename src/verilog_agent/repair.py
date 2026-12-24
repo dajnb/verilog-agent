@@ -44,16 +44,16 @@ def check_expectation(task, spec, error):
 def attribute(error: Diagnostic):
     """Only propose RTL edits when the failure gives implementation evidence."""
     stage, message = error.stage, error.message
-    if stage in ("tool", "oracle", "coverage", "testbench", "model"):
+    if stage in ("tool", "oracle", "coverage", "testbench", "model", "alignment"):
         return stage
     if stage == "code_review":
         return "review"
     if stage.startswith("compile_"):
-        if re.search(r"Unknown module type|not a port|port .* expects", message, re.IGNORECASE):
-            return "interface"
-        first_file = re.search(r"(dut|auto_tb|tb\d+)\.v:\d+", message)
+        first_file = re.search(r"(dut|auto_tb|tb\d+|startup\d+)\.v:\d+", message)
         if first_file and first_file[1] != "dut":
             return "testbench"
+        if re.search(r"Unknown module type|not a port|port .* expects", message, re.IGNORECASE):
+            return "interface"
         if "root module" in message.lower():
             return "testbench"
     if stage == "smoke" or stage.startswith("regression"):

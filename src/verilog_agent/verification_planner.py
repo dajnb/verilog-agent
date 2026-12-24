@@ -4,7 +4,7 @@ from itertools import accumulate
 
 from pydantic import Field
 
-from .cycle_model import Equations, Machine
+from .cycle_model import Equations, Logic, Machine
 from .prompts import render as prompt_for
 from .semantic_ir.schema import Record
 
@@ -31,6 +31,10 @@ class Vectors(Record):
 
 class Suite(VerificationPlan):
     rows: tuple[Vector, ...] = Field(min_length=2, max_length=128)
+
+
+class LogicSuite(Suite):
+    logic: Logic
 
 
 def check_plan(plan, ids):
@@ -61,7 +65,7 @@ def plan_tests(model, task, spec, inputs, outputs, clock, reference, feedback, g
     if not requirements:
         raise ValueError("Automatic tests require atomic requirement IDs")
     suite = model.ask(
-        Suite,
+        LogicSuite if reference == "model" else Suite,
         prompt_for("Suite", reference=reference),
         task=task,
         goals=goals,
@@ -71,11 +75,11 @@ def plan_tests(model, task, spec, inputs, outputs, clock, reference, feedback, g
         inputs=list(inputs.items()),
         outputs=list(outputs.items()),
         clock=clock,
-        timing=spec.ir.timing.model_dump(),
+        timing=spec.timing_context(),
         feedback=feedback,
     )
     plan, deferred = validated_plan(suite, structural, {i for i, _ in requirements})
-    return plan, Vectors(rows=suite.rows), deferred
+    return plan, suite, deferred
 
 
 def validated_plan(suite, structural, ids):
@@ -95,13 +99,47 @@ class Witness(Record):
 
 
 class IndependentReview(Record):
-    expected: tuple[tuple[int, ...], ...]
+    logic: Logic
     witnesses: tuple[Witness, ...]
     missing: tuple[str, ...]
 
 
-def review_vectors(model, task, spec, plan, vectors, inputs, outputs):
+def boundary_inputs(inputs):
+    """Exhaust small truth tables, otherwise exercise extremes and individual ports."""
+    widths = list(inputs.values())
+    bits = sum(widths)
+    masks = tuple((1 << w) - 1 for w in widths)
+    if bits <= 6:
+        for value in range(1 << bits):
+            yield tuple(
+                (value >> offset) & mask
+                for offset, mask in zip(accumulate(widths, initial=0), masks)
+            )
+        return
+    yield (0,) * len(widths)
+    yield masks
+    yield tuple(mask // 3 for mask in masks)
+    yield tuple(mask ^ (mask // 3) for mask in masks)
+    for i, width in enumerate(widths):
+        for value in (1, 1 << (width - 1), masks[i]):
+            yield (0,) * i + (value,) + (0,) * (len(widths) - i - 1)
+
+
+def review_vectors(model, task, spec, plan, suite, inputs, outputs):
     """Recompute blindly. Do not reveal the proposed outputs or candidate RTL."""
+    rows = list(suite.rows)
+    if any(row.expected for row in rows):
+        raise ValueError("Return expected=[] and express outputs using logic.outputs only")
+    planner = Machine(suite.logic, inputs, outputs)
+    sequence = [r.inputs for r in rows]
+    if inputs and len(set(sequence)) < 2:
+        raise ValueError("Use distinct input stimuli")
+    if {r.case for r in rows} != set(range(1, len(plan.cases) + 1)):
+        raise ValueError("Use each 1-based case number and no other case numbers")
+    extra = [x for x in dict.fromkeys(boundary_inputs(inputs)) if x not in sequence][:64]
+    if extra and (len(rows) + len(extra) > 128 or len(plan.cases) >= 32):
+        raise ValueError("Reserve room for boundary probes: use <=64 rows and <=31 cases")
+    expected = list(planner.trace(sequence + extra))
     doc = spec.requirements
     review = model.ask(
         IndependentReview,
@@ -109,23 +147,33 @@ def review_vectors(model, task, spec, plan, vectors, inputs, outputs):
         task=task,
         decisions=doc.get("decisions", {}),
         requirements=[(r["id"], r["summary"]) for r in doc["requirements"]],
-        timing=spec.ir.timing.model_dump(),
+        timing=spec.timing_context(),
         inputs=list(inputs.items()),
         output_ports=[{"name": name, "bits": width} for name, width in outputs.items()],
         cases=[(n, c.goal, c.ids) for n, c in enumerate(plan.cases, 1)],
         steps=[
             {"step": n, "case": r.case, "inputs": dict(zip(inputs, r.inputs))}
-            for n, r in enumerate(vectors.rows, 1)
+            for n, r in enumerate(rows, 1)
         ],
     )
-    if len(review.expected) != len(vectors.rows):
-        raise ValueError("Independent review needs one result per step")
-    for n, (row, expected) in enumerate(zip(vectors.rows, review.expected), 1):
-        if row.expected != expected:
+    witnesses = checked_witnesses(plan, [r.case for r in rows], review)
+    audit = Machine(review.logic, inputs, outputs)
+    checks = {"witnesses": witnesses, "added": []}
+    if extra:
+        probe = Scenario(goal="combinational_boundaries", ids=())
+        plan = VerificationPlan(cases=(*plan.cases, probe), review_only=plan.review_only)
+        number = len(plan.cases)
+        witnesses[number] = len(rows) + 1
+        checks["added"].append({"goal": probe.goal, "case": number, "first_step": len(rows) + 1})
+        rows.extend(Vector(case=number, inputs=x, expected=()) for x in extra)
+    for n, other in enumerate(audit.trace(sequence + extra)):
+        if expected[n] != other:
             raise ValueError(
-                f"Independent expected values disagree at step {n}. Recompute from the spec"
+                f"Combinational models disagree at step {n + 1}, inputs={rows[n].inputs}"
             )
-    return checked_witnesses(plan, [r.case for r in vectors.rows], review)
+        rows[n] = rows[n].model_copy(update={"expected": expected[n]})
+    models = {"planner": suite.logic.model_dump(), "audit": review.logic.model_dump()}
+    return plan, Vectors(rows=tuple(rows)), checks, models
 
 
 def checked_witnesses(plan, case_numbers, review):
@@ -205,7 +253,7 @@ def plan_cycles(model, task, spec, inputs, outputs, feedback):
         raise ValueError("Automatic tests require atomic requirement IDs")
     context = {
         "task": task,
-        "timing": spec.ir.timing.model_dump(),
+        "timing": spec.timing_context(),
         "inputs": list(inputs.items()),
         "outputs": list(outputs.items()),
         "requirements": [(r["id"], r["summary"]) for r in items],

@@ -47,7 +47,11 @@ def test_validate_full_batch_before_running(tmp_path, monkeypatch, line):
 
 
 def test_batch_continues_and_summarizes(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli, "LanguageModel", object)
+    def offline_model(*, timing_defaults):
+        assert timing_defaults
+        return object()
+
+    monkeypatch.setattr(cli, "LanguageModel", offline_model)
     calls = []
 
     def fake_run(model, spec, top, tests, root, **options):

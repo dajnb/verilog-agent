@@ -1,4 +1,4 @@
-"""Bounded, declarative clocked reference models. No execution of generated code."""
+"""Bounded, declarative combinational and clocked reference models. No execution of generated code."""
 
 import ast
 import keyword
@@ -21,9 +21,12 @@ class Observation(Record):
     expression: str = Field(min_length=1, max_length=512)
 
 
-class Equations(Record):
-    registers: tuple[Register, ...] = Field(min_length=1, max_length=32)
+class Logic(Record):
     outputs: tuple[Observation, ...] = Field(min_length=1, max_length=64)
+
+
+class Equations(Logic):
+    registers: tuple[Register, ...] = Field(min_length=1, max_length=32)
 
 
 _BINARY = {
@@ -101,7 +104,7 @@ def _parse(text, names):
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id == "signed"
+            and node.func.id in {"signed", "popcount"}
             and len(node.args) == 2
             and not node.keywords
             and isinstance(node.args[1], ast.Constant)
@@ -135,8 +138,13 @@ def _value(node, env):
         return value
     if isinstance(node, ast.Call):
         value = _value(node.args[0], env)
-        sign = 1 << (node.args[1].value - 1)
-        return None if value is None else (value + sign) % (2 * sign) - sign
+        if value is None:
+            return None
+        width = node.args[1].value
+        if node.func.id == "popcount":
+            return (value & ((1 << width) - 1)).bit_count()
+        sign = 1 << (width - 1)
+        return (value + sign) % (2 * sign) - sign
     if isinstance(node, ast.UnaryOp):
         value = _value(node.operand, env)
         return None if value is None else int(_UNARY[type(node.op)](value))
@@ -161,15 +169,16 @@ def _value(node, env):
 class Machine:
     def __init__(self, equations, inputs, outputs):
         self.inputs = inputs
-        regs = {r.name for r in equations.registers}
-        if len(regs) != len(equations.registers) or regs.intersection(inputs):
+        registers = equations.registers if isinstance(equations, Equations) else ()
+        regs = {r.name for r in registers}
+        if len(regs) != len(registers) or regs.intersection(inputs):
             raise ValueError("Register name collision")
         if {o.name for o in equations.outputs} != set(outputs) or len(equations.outputs) != len(
             outputs
         ):
             raise ValueError("Map every output exactly once")
         names = regs.union(inputs)
-        self.updates = {r.name: (_parse(r.update, names), r.width) for r in equations.registers}
+        self.updates = {r.name: (_parse(r.update, names), r.width) for r in registers}
         expressions = {o.name: _parse(o.expression, names) for o in equations.outputs}
         self.reads = {name: (expressions[name], width) for name, width in outputs.items()}
 

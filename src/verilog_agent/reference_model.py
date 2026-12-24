@@ -11,7 +11,7 @@ def select_reference(task, spec, inputs, outputs):
         spec.timing == "sequential"
         and set(inputs) == {timing.reset.value, "en", "din"}
         and timing.reset.value not in ("en", "din")
-        and timing.active_level.value
+        and spec.timing_value("active_level")
         and timing.reset_value.value == 0
         and inputs["en"] == 1
         and outputs == {"sum": inputs["din"]}
@@ -49,7 +49,7 @@ def widen(kind, value, src, dst):
 
 def evaluate(kind, spec, vectors, inputs, outputs):
     if kind == "model":
-        return vectors
+        raise ValueError("Model-derived expectations require two executable rules")
     width = next(iter(outputs.values()))
     limit = (1 << width) - 1
     total = 0
@@ -60,7 +60,7 @@ def evaluate(kind, spec, vectors, inputs, outputs):
         if kind == "saturating_accumulator":
             signals = dict(zip(inputs, row.inputs))
             timing = spec.ir.timing
-            if signals[timing.reset.value] == int(timing.active_level.value == "high"):
+            if signals[timing.reset.value] == int(spec.timing_value("active_level") == "high"):
                 total = 0
             elif signals["en"]:
                 total = min(limit, total + signals["din"])
@@ -88,7 +88,7 @@ def probes(kind, spec, inputs):
         }
 
     timing = spec.ir.timing
-    active = int(timing.active_level.value == "high")
+    active = int(spec.timing_value("active_level") == "high")
     limit = (1 << inputs["din"]) - 1
 
     def drive(en, data, reset=False):
@@ -129,7 +129,7 @@ def observed(kind, spec, inputs, vectors):
         ]
 
     timing = spec.ir.timing
-    active = int(timing.active_level.value == "high")
+    active = int(spec.timing_value("active_level") == "high")
     limit = (1 << inputs["din"]) - 1
     prev = None
     recovered = False

@@ -138,26 +138,28 @@ EXAMPLES = {
             "Putting 8 or 9 in row.case or repeating 8 in review_only.",
         ),
         (
-            "4-bit XOR, inputs in order [a,b], one output, first case, model computes expected",
-            '{"case":1,"inputs":[9,3],"expected":[10]}',
+            "4-bit XOR, inputs in order [a,b], one output, first case, Python evaluates a ^ b",
+            '{"case":1,"inputs":[9,3],"expected":[]}',
             "Swapping port order or including a clock as data.",
         ),
+    ),
+    "CycleSuite": (
         (
             "Completion when pre-edge index equals K-1, index starts at zero",
             "Use an initialization row then K advance rows. Check the last advance and the next cycle.",
             "Stopping at the first row where the updated index equals K-1.",
         ),
-    ),
-    "IndependentReview": (
         (
             "Edge assignments a<=x and b<=a. Initial a=0,b=0. Inputs x=1 then x=0.",
             "After the two edges the observed b values are [[0],[1]].",
             "Reading new a while computing b at the same edge.",
         ),
+    ),
+    "IndependentReview": (
         (
-            "6-bit two's-complement difference 2 minus 5",
-            "Encode -3 as 64-3=61. One output yields [61].",
-            "Submitting -3 or 64 as an unsigned 6-bit pattern.",
+            "Odd parity of a 13-bit word",
+            "Use expression popcount(word, 13) & 1 for the output.",
+            "Returning one predicted number per stimulus.",
         ),
         (
             "Step 4 belongs to case 2 and actually satisfies the hold preconditions",
@@ -181,5 +183,4 @@ EXAMPLES = {
     ),
 }
 EXAMPLES["Candidate"] = EXAMPLES["Generated"]
-EXAMPLES["CycleSuite"] = (EXAMPLES["Suite"][2], EXAMPLES["IndependentReview"][0])
-EXAMPLES["CycleAudit"] = (EXAMPLES["IndependentReview"][0], EXAMPLES["CodeReview"][0])
+EXAMPLES["CycleAudit"] = (EXAMPLES["CycleSuite"][1], EXAMPLES["CodeReview"][0])

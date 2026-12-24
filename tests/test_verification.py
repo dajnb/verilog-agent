@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from verilog_agent.agent import EXAMPLES, Demo, run
+from verilog_agent.cycle_model import Logic, Machine, Observation
 from verilog_agent.models import Patch, Spec
 from verilog_agent.reference_model import evaluate, select_reference
 from verilog_agent.semantic_ir.schema import SemanticIR, Timing
@@ -18,6 +19,7 @@ from verilog_agent.verification import (
 )
 from verilog_agent.verification_planner import (
     IndependentReview,
+    LogicSuite,
     Scenario,
     Suite,
     Vector,
@@ -122,11 +124,15 @@ def test_absence_requires_elaborated_evidence():
     assert check(spare) is False
 
 
+def logic(expression):
+    return Logic(outputs=(Observation(name="y", expression=expression),))
+
+
 class Model(Demo):
     def __init__(self):
         self.calls = []
         self.review = IndependentReview(
-            expected=((65535,), (1,)),
+            logic=logic("x - 256 if x >= 128 else x"),
             witnesses=(Witness(case=1, step=1), Witness(case=2, step=2)),
             missing=(),
         )
@@ -146,14 +152,27 @@ class Model(Demo):
             ]
             assert "expected" not in context
             return self.review
-        return {Suite: Suite(**PLAN.model_dump(), rows=VECTORS.rows), Trace: self.trace}[schema]
+        if schema is LogicSuite:
+            return LogicSuite(
+                **PLAN.model_dump(),
+                rows=tuple(r.model_copy(update={"expected": ()}) for r in VECTORS.rows),
+                logic=logic("signed(x, 8)"),
+            )
+        if schema is Suite:
+            return Suite(
+                cases=(Scenario(goal="all_ones", ids=(1,)), Scenario(goal="zero", ids=(1,))),
+                review_only=(2,),
+                rows=VECTORS.rows,
+            )
+        assert schema is Trace
+        return self.trace
 
 
 def test_auto_repair_keeps_original_oracle(tmp_path):
     model = Model()
     report = run(
         model,
-        "extend",
+        (EXAMPLES / "spec.txt").read_text(),
         "extend8",
         [],
         tmp_path,
@@ -161,7 +180,7 @@ def test_auto_repair_keeps_original_oracle(tmp_path):
         seed=(EXAMPLES / "broken.v").read_text(),
     )
     assert report["status"] == "passed" and report["repairs"] == 1
-    assert model.calls == [Suite, IndependentReview, Trace]
+    assert model.calls == [Suite, Trace]
     path = Path(report["directory"])
     assert "MISMATCH" in (path / "round-0/smoke.log").read_text()
     assert "VECTOR_PASS 2 2" in (path / "round-1/smoke.log").read_text()
@@ -332,7 +351,7 @@ def test_port_and_bench_evidence_without_rtl_lines():
 @pytest.mark.parametrize(
     "invalid",
     [
-        {"expected": ((255,), (1,))},
+        {"logic": logic("x")},
         {"witnesses": (Witness(case=1, step=2), Witness(case=2, step=1))},
         {"missing": ("add boundary",)},
     ],
@@ -349,8 +368,8 @@ def test_untrusted_suite_never_triggers_rtl_repair(tmp_path, invalid):
         auto_tb=True,
         seed=(EXAMPLES / "broken.v").read_text(),
     )
-    assert model.calls == [Suite, IndependentReview] * 2
-    assert report["status"] == "error" and report["repairs"] == 0
+    assert model.calls == [LogicSuite, IndependentReview] * 2
+    assert report["status"] == "inconclusive" and report["repairs"] == 0
     root = Path(report["directory"])
     quality = json.loads((root / "verification_quality.json").read_text())
     assert quality["status"] == "rejected" and len(quality["rejections"]) == 2
@@ -363,7 +382,7 @@ def test_replan_after_missing_witness(tmp_path):
             result = super().ask(schema, instruction, **context)
             if schema is IndependentReview and self.calls.count(schema) == 1:
                 return result.model_copy(update={"witnesses": result.witnesses[:1]})
-            if schema is Suite and self.calls.count(schema) == 2:
+            if schema is LogicSuite and self.calls.count(schema) == 2:
                 assert "positive" in context["feedback"]
             return result
 
@@ -371,7 +390,7 @@ def test_replan_after_missing_witness(tmp_path):
     correct = (EXAMPLES / "broken.v").read_text().replace("{8'b0, x}", "$signed(x)")
     report = run(model, "extend", "extend8", [], tmp_path, auto_tb=True, seed=correct)
     assert report["status"] == "passed"
-    assert model.calls == [Suite, IndependentReview] * 2 + [Trace]
+    assert model.calls == [LogicSuite, IndependentReview] * 2 + [Trace]
 
 
 def test_extension_adds_boundary_patterns():
@@ -522,7 +541,7 @@ def test_auto_progress_promotes_longer_verified_prefix(tmp_path):
     model = Steps()
     result = run(
         model,
-        "extend",
+        (EXAMPLES / "spec.txt").read_text(),
         "extend8",
         [],
         tmp_path,
@@ -533,7 +552,7 @@ def test_auto_progress_promotes_longer_verified_prefix(tmp_path):
     entries = json.loads((root / "repair_history.json").read_text())["history"]
     assert [entry["outcome"] for entry in entries] == ["baseline", "improved", "passed"]
     assert entries[1]["progress"][1] == 1 and entries[2]["base_round"] == 1
-    assert model.calls == [Suite, IndependentReview, Trace]
+    assert model.calls == [Suite, Trace]
 
 
 class Clocked(Model):
@@ -700,3 +719,59 @@ def test_clocked_review_alone_never_rewrites_or_skips_coverage(tmp_path, monkeyp
     result = run(model, "capture", "extend8", [], tmp_path, auto_tb=True)
     assert result["reason"] == "coverage_gap" and result["repairs"] == 0
     assert not (Path(result["directory"]) / "verified.v").exists()
+
+
+@pytest.mark.parametrize("width", [3, 17, 93, 256])
+def test_combinational_rules_bit_width_signedness_and_output_order(width):
+    rules = Logic(outputs=(
+        Observation(name="ones", expression=f"popcount(~word, {width})"),
+        Observation(name="delta", expression=f"signed(word, {width}) - bias"),
+        Observation(name="parity", expression=f"popcount(word, {width}) & 1"),
+    ))
+    machine = Machine(rules, {"word": width, "bias": 3}, {"delta": 6, "ones": 9, "parity": 1})
+    assert list(machine.trace([((1 << width) - 1, 3), (0, 2)])) == [
+        (60, 0, width % 2), (62, width, 0)
+    ]
+
+
+def test_boundary_probes_detect_hidden_disagreement(tmp_path):
+    from verilog_agent.verification_planner import boundary_inputs
+
+    assert set(boundary_inputs({"a": 2, "b": 1})) == {
+        (a, b) for a in range(4) for b in (0, 1)
+    }
+    model = Model()
+    # Both planned rows agree. A generated probe with the MSB set distinguishes them.
+    model.review = model.review.model_copy(update={"logic": logic("x - 256 if x > 128 else x")})
+    result = run(model, "extend", "extend8", [], tmp_path, auto_tb=True,
+                 seed=(EXAMPLES / "broken.v").read_text())
+    assert result["status"] == "inconclusive" and result["repairs"] == 0
+    assert "inputs=(128,)" in result["reason"]
+
+
+def test_two_matching_wrong_rules_do_not_rewrite_correct_rtl(tmp_path):
+    class Wrong(Model):
+        def ask(self, schema, instruction, **context):
+            response = super().ask(schema, instruction, **context)
+            if schema in (LogicSuite, IndependentReview):
+                assert "logic" not in context and "rtl" not in context
+                return response.model_copy(update={"logic": logic("x")})
+            return response
+
+        def repair(self, *args):
+            pytest.fail("model-derived rules cannot authorize RTL repair")
+
+    rtl = (EXAMPLES / "broken.v").read_text().replace("{8'b0, x}", "$signed(x)")
+    result = run(Wrong(), "preserve negative inputs", "extend8", [], tmp_path,
+                 auto_tb=True, seed=rtl)
+    root = Path(result["directory"])
+    assert result["status"] == "inconclusive" and result["repairs"] == 0
+    assert (root / "round-0/dut.v").read_text() == rtl
+    assert (root / "combinational_models.json").is_file()
+    assert not (root / "verified.v").exists()
+    quality = json.loads((root / "verification_quality.json").read_text())
+    assert quality["on_mismatch"] == "stop_inconclusive"
+    assert quality["conflict"]["cycle"] == 1
+    history = json.loads((root / "repair_history.json").read_text())["history"]
+    assert history[0]["origin"] == "oracle"
+    assert history[0]["diagnostic"]["actual"] == "ffff"

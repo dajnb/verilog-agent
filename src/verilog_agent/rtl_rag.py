@@ -99,7 +99,7 @@ def constraints(text, spec):
     result = {}
     if timing:
         for key in ("edge", "reset_type", "active_level"):
-            value = getattr(timing, key).value
+            value = spec.timing_value(key)
             if value:
                 result[key] = value
     # Text fallback for the CLI and unspecified IR fields. Don't confuse reset edges with clocks.
