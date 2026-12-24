@@ -150,14 +150,16 @@ verilog-agent replay
 
 不带 `--seed` 的模型运行由 [generation.py](src/verilog_agent/generation.py) 中的 LangGraph 工作流生成首版 RTL。[混合路由](src/verilog_agent/routing.py) 读取原文、Semantic IR 和明确答复，按 9 个维度计分。需求条数不计分。端口超过 6 个、时序逻辑、参数化各 1 分。状态机、存储、多级运算、通信协议各 2 分。模块依赖 3 分，跨时钟域 4 分。
 
+默认只生成一个模块。复杂度等级保留在日志里，分数只决定是否需要模型规划。
+
 | 得分 | 复杂度 | 默认策略 |
 |---|---|---|
-| 0–1 | simple | `direct` 直接生成 |
-| 2–4 | medium | `planned` 先规划一个模块 |
-| 5–8 | complex | `adaptive` 由规划器选择单模块或拆分，查看 `design_plan` 事件的实际模式 |
-| ≥9 | advanced | `hierarchical` 按依赖顺序生成 2 至 8 个模块 |
+| 0–1 | simple | `direct` 跳过模型规划，直接生成单模块 |
+| ≥2 | medium（2–4）、complex（5–8）、advanced（≥9） | `planned` 先规划内部信号、状态转移、时序和边界，再生成单模块 |
 
-初分为 1、2、4、5、8、9，缺少时序或端口信息，或检测到特征冲突时，额外调用一次模型复核特征。修正项必须引用需求原文。Python 重新计分，模型调用失败、重复更正或引文无效时整批回退。分数为启发式估计。跨时钟域按 advanced 处理，明确要求子模块至少按 complex 分层生成。显式单模块限制优先。多时钟任务仍受上游 V1 接口校验限制。
+初分为 1 或 2、时序或端口信息缺失、特征有冲突时，额外调用一次模型复核。修正项须引用原文。Python 重新计分，模型调用失败、重复更正或引文无效时整批回退。跨时钟域标为 advanced，仍受上游 V1 接口校验限制。
+
+只有显式要求多模块（例如“使用 FIFO 子模块”）时才启用 `hierarchical`，按依赖顺序生成 2 至 8 个模块，顶层负责连接。显式单模块限制优先。单模块修复遇到无进展等情况时，仍可携带验证反馈重新规划一次，计入修复预算。
 
 在 `runs/<id>/routing.json` 查看特征、分项得分、初分、复核触发条件、修正引文、回退原因和最终路由。该文件在规划前写入。离线 `demo` 和带 `--seed` 的修复跳过生成路由。
 
@@ -259,7 +261,7 @@ verilog-agent run --spec spec.txt --top my_module --tb smoke.v --tb regression.v
 
 ## 统一 Prompt 与示例
 
-[Prompt 目录](src/verilog_agent/prompts/__init__.py) 集中管理 `rtl-v3` 的 17 个调用阶段。每次请求拼接通用约束、阶段规则和 1～3 条[短示例](src/verilog_agent/prompts/examples.py)。30 条独立示例分别给出输入、正确做法和常见错误，两个 RTL 生成入口共用同一组示例。选择只依赖阶段和验证模式，不查询数据库，也不根据题号选择答案。
+[Prompt 目录](src/verilog_agent/prompts/__init__.py) 集中管理 `rtl-v4` 的 17 个调用阶段。每次请求拼接通用约束、阶段规则和 1～3 条[短示例](src/verilog_agent/prompts/examples.py)。30 条独立示例分别给出输入、正确做法和常见错误，两个 RTL 生成入口共用同一组示例。选择只依赖阶段和验证模式，不查询数据库，也不根据题号选择答案。
 
 ```bash
 # 离线列出阶段，预览生成和验证提示词

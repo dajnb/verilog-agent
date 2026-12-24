@@ -23,7 +23,14 @@ PATTERNS = {
     "memory": r"存储器|寄存器堆|环形缓冲|(?<![a-z])(?:fifo|[bs]?ram|rom|memory)(?![a-z])",
     "datapath": r"流水线|多级运算|多阶段运算|pipelined?|multi.stage datapath",
     "protocol": r"(?<![a-z])(?:uart|spi|i2c|axi\d*|apb|ahb)(?![a-z])",
-    "dependencies": r"多模块|子模块|(?:多个|[二两三四五六七八2-8]个)模块|sub[ _-]?modules?|multi[ _-]?module",
+    "dependencies": (
+        r"多模块|(?:多个|[二两三四五六七八2-8]个)模块|\bmulti[ -]?modules?\b|"
+        r"\b(?:two|three|four|five|six|seven|eight|multiple|[2-8]) (?:separate )?modules?\b|"
+        r"(?:使用|包含|含|采用|实例化|拆分为|划分为|定义|实现|需要)"
+        r"(?:[一二两三四五六七八1-8]个)?[A-Za-z0-9_ -]*子模块|"
+        r"\b(?:use|include|instantiate|define|implement|split into|requires?) "
+        r"(?:[\w-]+ ){0,3}sub[ -]?modules?\b"
+    ),
     "cdc": r"多时钟|双时钟|跨时钟域|异步\s*fifo|(?:multi|dual)[ _-]?clock|"
     r"clock domain crossing|async(?:hronous)?[ _-]fifo|(?<![a-z])cdc(?![a-z])",
     "parameterized": r"参数化|parameteri[sz]ed|parameter\s+\w+",
@@ -124,14 +131,15 @@ def decide(task: str, spec: Spec, ask=None) -> Decision:
     features, conflicts = extract_features(task, spec)
     initial = sum(breakdown(features).values())
     single = matches(
-        r"(?<!简)单模块|单个模块|single[ -]module|(?:禁止|不得|不要)(?:使用|拆分为)?子模块"
+        r"(?<!简)单模块|单个模块|(?:single|only one|exactly one)[ -]module\b"
+        r"|(?:禁止|不得|不要)(?:使用|拆分为)?子模块"
         r"|(?:no|without) submodules?",
         task,
     )
     if single and features["dependencies"]:
         conflicts.append("dependencies")
     triggers = []
-    if initial in (1, 2, 4, 5, 8, 9):
+    if initial in (1, 2):
         triggers.append("threshold")
     if spec.timing not in ("sequential", "combinational") or not features["port_count"]:
         triggers.append("missing_info")
@@ -178,17 +186,15 @@ def decide(task: str, spec: Spec, ask=None) -> Decision:
     if features["cdc"]:
         complexity = "advanced"
         overrides.append("cdc")
-    if features["dependencies"] and not single:
+    # Complexity controls planning effort. Only requested hierarchy changes module count.
+    mode = "direct" if complexity == "simple" else "planned"
+    if single:
+        overrides.append("single_module")
+    elif features["dependencies"]:
         if complexity in ("simple", "medium"):
             complexity = "complex"
         overrides.append("explicit_modules")
-    mode = {"simple": "direct", "medium": "planned"}.get(complexity, "hierarchical")
-    if complexity == "complex" and not features["dependencies"]:
-        mode = "adaptive"
-    if single:
-        overrides.append("single_module")
-        if mode in ("hierarchical", "adaptive"):
-            mode = "planned"
+        mode = "hierarchical"
     return Decision(
         features=features,
         score_breakdown=points,

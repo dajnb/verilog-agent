@@ -63,6 +63,7 @@ class Fake(Demo):
         ("register", "sequential", "direct"),
         ("parameterized register", "sequential", "planned"),
         ("FSM FIFO", "sequential", "planned"),
+        ("parameterized UART FIFO FSM pipeline", "sequential", "planned"),
         ("use submodule", "combinational", "hierarchical"),
     ],
 )
@@ -72,8 +73,10 @@ def test_routes(task, timing, mode):
         {"task": task, "spec": spec, "top": "extend8", "hints": ["a", "a"]}
     )
     assert result["mode"] == mode
-    if task == "FSM FIFO":
-        assert result["routing"].mode == "adaptive"
+    assert result["routing"].mode == mode
+    if mode != "hierarchical":
+        assert list(result["files"]) == ["extend8"]
+        assert not result["plan"].blocks[0].dependencies
     assert result["context"]["hints"] == ["a"]
     with pytest.raises(ValueError, match="budget"):
         context(result, budget=1)

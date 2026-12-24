@@ -57,6 +57,40 @@ def test_ir_facts_and_decisions():
     assert not decision.features["fsm"] and not decision.features["datapath"]
     assert decision.overrides == ("cdc",)
     assert decision.complexity == "advanced"
+    assert decision.mode == "planned"
+
+
+@pytest.mark.parametrize(
+    "task,score",
+    [
+        ("parameterized FIFO", 4),
+        ("FSM FIFO", 5),
+        ("parameterized UART FIFO FSM", 8),
+        ("UART FIFO FSM pipeline", 9),
+    ],
+)
+def test_only_the_planning_boundary_triggers_score_review(task, score):
+    ask = Mock()
+    decision = decide(task, spec(), ask)
+    assert decision.score == score
+    assert decision.mode == "planned"
+    ask.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "task,mode",
+    [
+        ("UART FIFO with no submodules", "planned"),
+        ("FIFO interfaces with external submodules", "planned"),
+        ("单模块，内部包含 FIFO 子模块的功能", "planned"),
+        ("UART，使用 FIFO 子模块", "hierarchical"),
+        ("Implement two modules", "hierarchical"),
+        ("Instantiate a FIFO submodule", "hierarchical"),
+        ("Do not use submodules", "direct"),
+    ],
+)
+def test_hierarchy_requires_explicit_request(task, mode):
+    assert decide(task, spec()).mode == mode
 
 
 def test_negation_and_single_module():

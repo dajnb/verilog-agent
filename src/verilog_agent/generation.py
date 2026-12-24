@@ -175,8 +175,6 @@ def workflow(model, emit):
             decisions=state["spec"].answers(),
             repair_feedback=state.get("repair_feedback"),
         )
-        if mode == "adaptive":
-            mode = "hierarchical" if len(plan.blocks) > 1 else "planned"
         blocks = ordered(plan, top, mode == "hierarchical")
         emit("design_plan", mode=mode, order=[b.name for b in blocks])
         return {"mode": mode, "plan": plan.model_copy(update={"blocks": tuple(blocks)})}
@@ -245,7 +243,7 @@ def workflow(model, emit):
     graph.add_conditional_edges(
         "route",
         lambda state: state["mode"],
-        {"direct": "direct", "planned": "design", "adaptive": "design", "hierarchical": "design"},
+        {"direct": "direct", "planned": "design", "hierarchical": "design"},
     )
     graph.add_edge("direct", "build")
     graph.add_edge("design", "build")

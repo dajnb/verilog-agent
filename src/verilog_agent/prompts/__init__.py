@@ -4,7 +4,7 @@ import os
 
 from .examples import EXAMPLES
 
-VERSION = "rtl-v3"
+VERSION = "rtl-v4"
 TIMING = """For clocked logic, evaluate all RHS from pre-edge values and commit simultaneously.
 State reset does not imply output reset. A register without reset samples its RHS even during state reset.
 Check Boolean grouping and preserve the stated scope of each negation. When a state is unreachable,
@@ -150,9 +150,15 @@ Report unrealized cases and required observable behaviors not exercised in missi
 simulation of structural properties or unspecified behavior. If complete, missing must be empty."""
 
 MODES = {
-    "hierarchical": "Use 2-8 connected modules with top integrating children.",
-    "planned": "Use exactly one block with the supplied top name.",
-    "adaptive": "Prefer a single module. Only split distinct components into 2-8 connected modules.",
+    "hierarchical": """Use 2-8 connected modules with top integrating children. Honor the requested
+partition and use the fewest modules that satisfy it. Preserve the external top interface.
+Specify each child's exact port names, directions, widths, signedness, clock/reset and latency.
+Document how parents wire each child. Use unique module names and acyclic dependencies.
+Do not split individual registers, states or expressions into extra modules.""",
+    "planned": """Use exactly one block with the supplied top name and dependencies=[].
+Keep all logic inside this module. Plan internal signals, combinational equations, register
+updates, reset and enable priorities, and boundary cases only where relevant. Describe any
+FSM transitions or pipeline stages inside control_and_timing, never as separate modules.""",
 }
 
 
