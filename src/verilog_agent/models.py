@@ -82,3 +82,9 @@ class Diagnostic(Record):
     actual: str | None = None
     confidence: float = 0.4
     history: list[dict] = Field(default_factory=list)
+
+
+class Recovery(Record):
+    action: Literal["patch", "retrieve", "replan", "review_test", "stop"]
+    reason: str = Field(min_length=1, max_length=180)
+    focus: str = Field(max_length=100)

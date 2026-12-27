@@ -115,6 +115,7 @@ class Repairs:
         self.emit = emit
         self.best = None
         self.history = []
+        self.decisions = []
         self.seen = set()
         self.replanned = False
         self.pending_change = ""
@@ -130,6 +131,7 @@ class Repairs:
             "reason": reason,
             "best_round": best_round,
             "history": self.history,
+            "supervisor": self.decisions,
         }
         (self.directory / "repair_history.json").write_text(
             json.dumps(data, ensure_ascii=False, indent=2) + "\n"
@@ -208,6 +210,8 @@ class Repairs:
         base = self.best
         rejection = None
         if method == "replan":
+            if self.decisions:
+                feedback["focus"] = self.decisions[-1]["focus"]
             state = workflow(model, self.emit).invoke(
                 {
                     "task": task,
@@ -215,6 +219,7 @@ class Repairs:
                     "spec": spec,
                     "hints": hints,
                     "repair_feedback": feedback,
+                    "skip_rag": bool(self.decisions),
                 }
             )
             source = state["files"][top]

@@ -5,7 +5,7 @@ import pytest
 from typer.testing import CliRunner
 
 from verilog_agent.cli import app
-from verilog_agent.models import Patch
+from verilog_agent.models import Patch, Recovery
 from verilog_agent.prompts import EXAMPLES, TASKS, VERSION, render
 from verilog_agent.routing import Judgment
 from verilog_agent.semantic_ir.plan import Constraint
@@ -18,7 +18,7 @@ from verilog_agent.verification_planner import Vector, Witness
 def test_stage_examples_and_no_benchmark_answers():
     assert TASKS.keys() == EXAMPLES.keys()
     unique = {sample for group in EXAMPLES.values() for sample in group}
-    assert 20 <= len(unique) <= 30
+    assert 20 <= len(unique) <= 31
     tasks = Path(__file__).parents[1] / "benchmarks/scalebench15/tasks.jsonl"
     names = [json.loads(line)["top"] for line in tasks.read_text().splitlines()]
     for stage, samples in EXAMPLES.items():
@@ -41,6 +41,7 @@ def test_structured_examples_match_stage_schemas():
         "IndependentReview": Witness,
         "Trace": Binding,
         "Patch": Patch,
+        "Recovery": Recovery,
     }
     for stage, schema in schemas.items():
         records = [good for _, good, _ in EXAMPLES[stage] if good.startswith("{")]

@@ -51,6 +51,7 @@ class AgentState(TypedDict, total=False):
     mode: str
     routing: Decision
     repair_feedback: dict
+    skip_rag: bool
     plan: DesignPlan
     context: dict
     files: dict[str, str]
@@ -106,7 +107,7 @@ def context(state, budget=24000):
 def with_references(state, block, budget=24000):
     """Keep retrieved examples local to the generation call for this module."""
     data = state["context"].copy()
-    if os.getenv("VERILOG_AGENT_RAG", "1") == "0":
+    if state.get("skip_rag") or os.getenv("VERILOG_AGENT_RAG", "1") == "0":
         return data
     spec = state["spec"]
     if len(state["plan"].blocks) == 1:

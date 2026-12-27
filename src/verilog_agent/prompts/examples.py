@@ -182,5 +182,12 @@ EXAMPLES = {
         ),
     ),
 }
+EXAMPLES["Recovery"] = (
+    (
+        "Same failure after patch. Allowed actions include retrieve.",
+        '{"action":"retrieve","reason":"Boundary case still fails","focus":"counter wraparound"}',
+        "Repeating the failed edit or weakening a test.",
+    ),
+)
 EXAMPLES["Candidate"] = EXAMPLES["Generated"]
 EXAMPLES["CycleAudit"] = (EXAMPLES["CycleSuite"][1], EXAMPLES["CodeReview"][0])

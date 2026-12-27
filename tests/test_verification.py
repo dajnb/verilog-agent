@@ -188,6 +188,40 @@ def test_auto_repair_keeps_original_oracle(tmp_path):
     assert rows[0]["passed_cases"] == [1, 2] and rows[1]["passed_cases"] == []
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+def test_supervisor_replays_and_recomputes_frozen_vectors(tmp_path, monkeypatch, conflict):
+    monkeypatch.setenv("VERILOG_AGENT_SUPERVISOR", "1")
+    model = Model()
+    actions = iter(["review_test", "patch"])
+    model.supervise = lambda **data: {"action": next(actions), "reason": "check", "focus": ""}
+    replayed = []
+
+    def reference(*args):
+        result = evaluate(*args)
+        if list(tmp_path.glob("*/review-0")):
+            replayed.append(result)
+            if conflict:
+                return result.model_copy(update={"rows": ()})
+        return result
+
+    monkeypatch.setattr("verilog_agent.verification.evaluate", reference)
+    result = run(
+        model,
+        (EXAMPLES / "spec.txt").read_text(),
+        "extend8",
+        [],
+        tmp_path,
+        auto_tb=True,
+        seed=(EXAMPLES / "broken.v").read_text(),
+    )
+    root = Path(result["directory"])
+    assert len(replayed) == 1
+    assert json.loads((root / "vectors.json").read_text()) == replayed[0].model_dump(mode="json")
+    assert result["status"] == ("inconclusive" if conflict else "passed")
+    assert result["repairs"] == int(not conflict)
+    assert (root / "verified.v").exists() is not conflict
+
+
 def test_manual_and_auto_coverage_gap_blocks_acceptance(tmp_path):
     model = Model()
     model.trace = Trace(bindings=(Binding(id=1, lines=(2,)),))

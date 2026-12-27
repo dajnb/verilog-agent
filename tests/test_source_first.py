@@ -115,6 +115,9 @@ def offline_model(tmp_path, monkeypatch, respond):
         assert body["response_format"] == {"type": "json_object"}
         system, user = body["messages"]
         schema = json.loads(system["content"].splitlines()[-1])
+        if schema["title"] == "Recovery":
+            assert body["max_tokens"] == 300
+            assert len(user["content"].encode()) <= 2000
         content = respond(schema["title"], json.loads(user["content"]))
         return httpx.Response(
             200,
@@ -148,6 +151,7 @@ def test_invalid_provider_json_rejected(tmp_path, monkeypatch):
     "outcome", ["satisfied", "missing", "malformed", "repair", "auto", "bad_import"]
 )
 def test_source_first_full_workflow(tmp_path, monkeypatch, outcome):
+    monkeypatch.setenv("VERILOG_AGENT_SUPERVISOR", "1")
     calls = []
     queries = []
     monkeypatch.setenv("VERILOG_AGENT_RAG", "1")
@@ -182,6 +186,9 @@ def test_source_first_full_workflow(tmp_path, monkeypatch, outcome):
                     {"case": 2, "inputs": [0], "expected": []},
                 ],
             }
+        if stage == "Recovery":
+            assert "patch" in data["allowed"]
+            return {"action": "patch", "reason": "local error", "focus": "sign"}
         if stage == "Patch":
             assert data["task"] == TASK and data["answers"]["style"]["source"] == "answer"
             return {"old": "{8'b0, x}", "new": "$signed(x)"}
@@ -229,7 +236,7 @@ def test_source_first_full_workflow(tmp_path, monkeypatch, outcome):
     assert (folder / "verified.v").exists() == passed
     assert report["repairs"] == int(outcome == "repair")
     assert calls == ["SemanticIR", "Generated", "CodeReview"] + (
-        ["Patch", "CodeReview"] if outcome == "repair" else []
+        ["Recovery", "Patch", "CodeReview"] if outcome == "repair" else []
     ) + (["Suite"] if outcome == "auto" else []) + ["Alignment"] * (
         1 if outcome == "malformed" else 2
     )

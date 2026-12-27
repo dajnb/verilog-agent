@@ -52,7 +52,7 @@ verilog-agent rag "8N1 UART 带 FIFO 波特率分频" --limit 3
 
 **生成路径**　`run` 和 `batch` 在 LangGraph 的生成节点默认调用[本地检索](src/verilog_agent/rtl_rag.py)。单模块查询使用完整原文和用户明确答复，多模块按当前目标模块职责和接口查询。中英文标签与描述按逻辑模式建索引，使用 BM25Plus、IDF 加权标签余弦和主题匹配打分，结合 Semantic IR 中的时钟、复位和运算符号筛选。[向量检索](src/verilog_agent/dense_rag.py) 在相同的兼容候选集上按余弦相似度取前十。混合分数由 65% 稀疏分数和 35% 向量分数组成，缺失分量按零计。仅向量召回的结果要求余弦相似度至少 0.50。分数用于同一次查询内排序，不代表正确概率。
 
-每个模式最多取一个版本，兼顾多个主题，每次生成最多附加三条 `rtl_references`。保留 24,000 字节上下文上限，空间不足时整条舍弃。示例只参与生成，审查与测试继续使用原需求。可在 `events.jsonl` 的 `rtl_rag` 事件查看检索模式、实际选中的 ID 和分数。设置环境变量 `VERILOG_AGENT_RAG=0` 可关闭该注入，原有五条提示检索与静态 few-shot 开关独立。离线 `demo` 仍展示原先的修复流程。
+每个模式最多取一个版本，兼顾多个主题，每次生成最多附加三条 `rtl_references`。保留 24,000 字节上下文上限，空间不足时整条舍弃。示例参与初稿生成，也可在验证失败后由 Supervisor 选择重检索用于修复。审查与测试继续使用原需求。可在 `events.jsonl` 的 `rtl_rag` 事件查看检索模式、实际选中的 ID 和分数。设置环境变量 `VERILOG_AGENT_RAG=0` 可关闭该注入，原有五条提示检索与静态 few-shot 开关独立。离线 `demo` 仍展示原先的修复流程。
 
 在仓库根目录可重建、检查和评估知识库。
 
@@ -271,7 +271,7 @@ verilog-agent run --spec spec.txt --top my_module --tb smoke.v --tb regression.v
 
 ## 统一 Prompt 与示例
 
-[Prompt 目录](src/verilog_agent/prompts/__init__.py) 集中管理 `rtl-v5` 的 17 个调用阶段。每次请求拼接通用约束、阶段规则和 1～3 条[短示例](src/verilog_agent/prompts/examples.py)。30 条独立示例分别给出输入、正确做法和常见错误，两个 RTL 生成入口共用同一组示例。选择只依赖阶段和验证模式，不查询数据库，也不根据题号选择答案。
+[Prompt 目录](src/verilog_agent/prompts/__init__.py) 集中管理 `rtl-v5` 的 18 个调用阶段。每次请求拼接通用约束、阶段规则和 1～3 条[短示例](src/verilog_agent/prompts/examples.py)。31 条独立示例分别给出输入、正确做法和常见错误，两个 RTL 生成入口共用同一组示例。选择只依赖阶段和验证模式，不查询数据库，也不根据题号选择答案。
 
 ```bash
 # 离线列出阶段，预览生成和验证提示词
@@ -314,7 +314,40 @@ verilog-agent batch benchmarks/scalebench15/tasks.jsonl
 1. **归因**。结合失败阶段、文件位置和仿真输出区分 RTL、接口、测试台、工具、期望值和覆盖问题。手写测试台按上面的十六进制 `MISMATCH` 格式输出时，对可识别的纯位宽扩展额外复算。测试台语法错误、缺少成功标记、发现期望值冲突或验证证据不足时停止改码。其他自定义断言仍可能被归为 RTL 故障。
 2. **局部修复**。向模型提供诊断和最近三轮的尝试摘要。只允许替换能在基准版本中唯一定位的片段。重复代码跳过 EDA。
 3. **比较与回滚**。先按静态检查、各套测试的编译与仿真、综合、源码审查的顺序比较进度。同一自动仿真阶段再比较连续通过的向量数。进度相同或倒退时保留原基准。这个排序用于选择下一次修改的起点，无法衡量全部功能的正确性。
-4. **重新规划**。单模块任务出现无效补丁、重复候选或修复无进展时，若使用支持结构化调用的模型且有剩余预算，可重新规划并生成一次完整单模块 RTL。之后仍可继续局部修复。默认 `--max-repairs 3` 限制修复尝试次数，一次重新规划可能调用模型多次。
+4. **重新规划**。单模块任务可重新规划并生成一次完整 RTL。默认 `--max-repairs 3` 限制修复尝试次数，包括无效补丁、重复候选和重新规划。一次重新规划可能调用模型多次。
+
+### 仅在验证失败后调用 Supervisor
+
+`run` 和 `batch` 默认启用 [Supervisor](src/verilog_agent/supervisor.py)。首次生成与验收沿用原流程。首次通过、无修复预算、工具异常、测试台故障、期望值冲突、需求争议或覆盖证据不足时，跳过决策。离线 `demo` 和没有 `supervise` 接口的适配器沿用规则调度。
+
+可修复的失败先归因，再比较候选版本并回滚。主控读取原文摘要、最佳版本的诊断、最近三轮结果、历史动作和剩余预算。模型通过 `Recovery` 返回动作、简短理由和关注点。程序检查允许列表，拒绝越权操作。无效输出或决策请求失败时，按允许范围依次尝试选择局部修复、重新规划或停止，并记录回退原因。
+
+| 动作 | 行为和限制 |
+| --- | --- |
+| `patch` | 对最佳候选作唯一匹配的局部替换。新版本从头执行原验证流程。 |
+| `retrieve` | 用原文、明确答复、故障类型、信号和模型关键词查询 RTL 库，最多取两条，单条限 3,000 字节。决策模型看到命中 ID，下一次修改获得代码片段。每题最多两次，每次修改前最多一次。组合逻辑、`--diagnostic-only` 或 `VERILOG_AGENT_RAG=0` 不开放该动作。 |
+| `replan` | 复用 LangGraph 单模块规划与生成，每题最多一次。使用本轮已有提示，不再隐式重复查询 RTL 库。 |
+| `review_test` | 行为失配时最多一次。在 `review-N/` 重新运行相同 RTL 和测试。内置自动参考模型还会重算所有向量。手写测试重放只能检查可复现性。无法复现或复算冲突时返回 `inconclusive`。 |
+| `stop` | 结束并保留未通过的最佳候选。主控不能宣告成功、修改测试或放宽验收。 |
+
+重检索和复查后返回主控，不扣改码次数。无效补丁、重复候选，或相邻两轮在相同阶段、错误类型、信号、周期、输入和期望值上停滞，都会暂时禁用直接补丁。此时需要新的检索命中才能再次选择补丁，也可选择重新规划或停止。
+
+每题最多 5 次主控决策。最后一次不开放需要再次决策的只读动作。单次动态输入 JSON 限 2,000 个 UTF-8 字节，另有固定提示词和 Schema，输出上限 300 Token，决策请求关闭 SDK 自动重试。这些限制只针对主控，生成、修复和验证仍有各自的调用开销。原有五条内存提示的重排与 RTL 库查询独立。
+
+`events.jsonl` 记录 `supervisor_decision`、`repair_rag` 和 `review_test`。在 `repair_history.json` 的 `supervisor` 数组核对每次允许动作、基准轮次、选择理由、回退及只读结果。实际发生决策时，`report.json` 还会记录 `supervisor_decisions`。
+
+```bash
+# 离线验证主控，预设模型回答，使用本地知识库与真实 EDA
+pytest -q tests/test_supervisor.py tests/test_verification.py -k supervisor
+verilog-agent prompt Recovery
+
+# 配置模型后，对相同错误起点分别使用主控和旧规则。两次均调用模型
+verilog-agent run --seed src/verilog_agent/examples/broken.v
+verilog-agent replay
+VERILOG_AGENT_SUPERVISOR=0 verilog-agent run --seed src/verilog_agent/examples/broken.v
+```
+
+### 修复与回滚演示
 
 ```bash
 # 离线演示局部修复，使用真实 Icarus 和 Yosys

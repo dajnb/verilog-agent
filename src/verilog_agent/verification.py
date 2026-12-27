@@ -399,6 +399,24 @@ class VerificationExecutor:
                 return self._conflict(folder, error)
         return error
 
+    def review_failure(self, task, base):
+        """Replay the fixed failing version in isolation. Never update the oracle."""
+        folder = self.directory / f"review-{base.number}"
+        folder.mkdir()
+        (folder / "dut.v").write_text(base.source)
+        replay = self.verify(folder)
+        if replay != base.error:
+            return "not_reproduced"
+        if replay.stage == getattr(self, "stage", None):
+            inputs, outputs, _ = interface(self.spec, self.top)
+            kind = select_reference(task, self.spec, inputs, outputs)
+            if kind == "model":
+                return "untrusted_oracle"
+            expected = evaluate(kind, self.spec, self.vectors, inputs, outputs)
+            if expected != self.vectors:
+                return "reference_conflict"
+        return "reproduced"
+
     def _conflict(self, folder, error):
         # Agreement by models from the same provider cannot establish RTL fault.
         self.quality.update(status="inconclusive", round=folder.name, conflict=error.model_dump())

@@ -6,7 +6,7 @@ from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
 
 from .generation import DesignPlan, Generated
-from .models import Candidate, Patch, Spec
+from .models import Candidate, Patch, Recovery, Spec
 from .prompts import render as prompt_for
 from .semantic_ir import Corrections, SemanticIR, resolve
 from .semantic_ir.plan import Inventory, Projection
@@ -58,7 +58,8 @@ class LanguageModel:
         elif host.endswith(".aliyuncs.com") and self.model.startswith("qwen3"):
             extra = {"enable_thinking": False}
         try:
-            answer = self.client.chat.completions.create(
+            client = self.client.with_options(max_retries=0) if schema is Recovery else self.client
+            answer = client.chat.completions.create(
                 model=self.model,
                 temperature=0,
                 extra_body=extra,
@@ -80,7 +81,7 @@ class LanguageModel:
                     CycleAudit,
                     CycleSuite,
                 )
-                else 1200,
+                else (300 if schema is Recovery else 1200),
                 messages=[
                     {"role": "system", "content": instruction},
                     {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
@@ -126,6 +127,9 @@ class LanguageModel:
             hints=hints,
         )
         return result.rtl
+
+    def supervise(self, **snapshot):
+        return self.ask(Recovery, prompt_for("Recovery"), **snapshot)
 
     def repair(self, task, spec, hints, source, diagnostic):
         return self.ask(

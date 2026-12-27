@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from pathlib import Path
 from typing import Protocol
@@ -10,6 +11,7 @@ from .models import Diagnostic, Patch, Spec
 from .repair import Repairs, attribute, check_expectation
 from .retrieval import rank
 from .semantic_ir import Clarification
+from .supervisor import Supervisor
 from .verification import VerificationExecutor
 
 EXAMPLES = Path(__file__).parent / "examples"
@@ -87,6 +89,8 @@ def run(
         display(record)
 
     repairs = Repairs(directory, emit)
+    supervisor = None
+    supervised = hasattr(model, "supervise") and os.getenv("VERILOG_AGENT_SUPERVISOR", "1") != "0"
     method = "seed" if seed is not None else "generate"
     source = None
 
@@ -99,6 +103,8 @@ def run(
             "directory": str(directory),
             "best_round": best_round,
         }
+        if repairs.decisions:
+            result["supervisor_decisions"] = len(repairs.decisions)
         if timing_defaults:
             result["timing_defaults"] = timing_defaults
         save(directory / "report.json", result)
@@ -250,9 +256,19 @@ def run(
                 return finish("failed", "repair_limit")
 
             base = repairs.best
-            hints = retrieve(base.error)
+            base_hints = retrieve(base.error)
             while True:
-                method = repairs.choose(model, top, improved)
+                hints = base_hints.copy()
+                if supervised:
+                    if supervisor is None:
+                        supervisor = Supervisor(task, spec, executor, repairs, dynamic)
+                    method = supervisor.choose(model, max_repairs - current, hints)
+                    if method == "verification_dispute":
+                        return finish("inconclusive", method)
+                    if method not in ("patch", "replan"):
+                        return finish("failed", method)
+                else:
+                    method = repairs.choose(model, top, improved)
                 feedback = repairs.feedback()
                 emit(
                     "repair_decision",
