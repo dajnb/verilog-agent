@@ -7,6 +7,7 @@ module tb;
     #1;
     if (y !== 16'hffff)
       $fatal(1, "MISMATCH signal=y cycle=1 input=%h expected=ffff actual=%h", x, y);
+    $display("CHECK_PASS x=ff -> y=ffff (negative input sign extension)");
     $display("TEST_PASS");
     $finish;
   end

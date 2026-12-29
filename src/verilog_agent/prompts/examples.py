@@ -191,3 +191,6 @@ EXAMPLES["Recovery"] = (
 )
 EXAMPLES["Candidate"] = EXAMPLES["Generated"]
 EXAMPLES["CycleAudit"] = (EXAMPLES["CycleSuite"][1], EXAMPLES["CodeReview"][0])
+
+EXAMPLES["TaskSpec"] = EXAMPLES["SemanticIR"][1:]
+EXAMPLES["Logic"] = EXAMPLES["IndependentReview"][:1]

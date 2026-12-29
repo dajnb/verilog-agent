@@ -104,7 +104,7 @@ def offline_model(tmp_path, monkeypatch, respond):
     monkeypatch.setenv("LLM_API_KEY", "test")
     for name in ("LLM_BASE_URL", "LLM_MODEL_ID"):
         monkeypatch.delenv(name, raising=False)
-    model = LanguageModel(SAVED)
+    model = LanguageModel(SAVED, timing_defaults=False)  # Strict extraction regression.
     assert model.client.base_url.host == "api.deepseek.com"
 
     def post(request):

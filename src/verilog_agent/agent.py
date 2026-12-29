@@ -6,6 +6,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from .eda import ToolError
+from .failure import write_failure
 from .generation import audit_code, workflow
 from .models import Diagnostic, Patch, Spec
 from .repair import Repairs, attribute, check_expectation
@@ -70,10 +71,19 @@ def run(
     directory.mkdir(parents=True)
     current = 0
     timing_defaults = {}
+    warnings = []
+    executor = None
 
     def emit(event: str, **fields):
         if event == "timing_defaults":
             timing_defaults.update(fields["values"])
+        if event in (
+            "coverage_warning",
+            "review_warning",
+            "alignment_warning",
+            "verification_unavailable",
+        ):
+            warnings.append({"stage": event, **fields})
         if event in ("timing_defaults", "clarification"):
             save(directory / f"{event}.json", fields)
         if event == "route":
@@ -103,6 +113,23 @@ def run(
             "directory": str(directory),
             "best_round": best_round,
         }
+        if executor and executor.spec.lightweight:
+            result["verification"] = {
+                "level": (
+                    "functional"
+                    if status == "passed"
+                    else "basic"
+                    if status == "partial"
+                    else "unverified"
+                ),
+                "reference": getattr(executor, "quality", {}).get(
+                    "reference", "user_testbench" if executor.benches else None
+                ),
+                "warnings": warnings,
+            }
+        if status != "passed" and repairs.best and current >= max_repairs and current:
+            write_failure(repairs, executor, status, reason, current, max_repairs)
+            result["failure_report"] = "failure.md"
         if repairs.decisions:
             result["supervisor_decisions"] = len(repairs.decisions)
         if timing_defaults:
@@ -141,7 +168,7 @@ def run(
         (directory / "spec.txt").write_text(task)
         spec = model.parse(task, emit)
         if spec.ir:
-            save(directory / "semantic_ir.json", {"schema_version": "1.0", **spec.ir.model_dump()})
+            save(directory / "semantic_ir.json", spec.artifact(task))
         emit("spec", **spec.model_dump(exclude={"ir", "requirements"}))
         executor = VerificationExecutor(directory, top, spec, tests, timeout, emit)
         hints = retrieve()
@@ -165,13 +192,19 @@ def run(
         if auto_tb:
             try:
                 executor.prepare(model, task)
-            except ValueError as exc:
-                failure = Diagnostic(stage="oracle", kind="verification", message=str(exc))
-                emit("diagnosis", origin=attribute(failure), **failure.model_dump())
-                repairs.record(current, "prepare_tests", source, failure, "stop")
-                if executor.model_based:
-                    return finish("inconclusive", str(exc))
-                return finish("error", str(exc))
+            except (ValueError, RuntimeError) as exc:
+                if spec.lightweight:
+                    executor.unavailable = str(exc)
+                    emit("verification_unavailable", reason=str(exc))
+                elif isinstance(exc, RuntimeError):
+                    raise
+                else:
+                    failure = Diagnostic(stage="oracle", kind="verification", message=str(exc))
+                    emit("diagnosis", origin=attribute(failure), **failure.model_dump())
+                    repairs.record(current, "prepare_tests", source, failure, "stop")
+                    if executor.model_based:
+                        return finish("inconclusive", str(exc))
+                    return finish("error", str(exc))
         while True:
             folder = stage_source(source)
             if method == "replan":
@@ -189,6 +222,10 @@ def run(
                     return finish("failed", "unsupported_rtl")
             else:
                 error = executor.verify(folder)
+            if not error and executor.unavailable:
+                repairs.record(current, method, source, None, "basic_only")
+                (directory / "candidate.v").write_text(source)
+                return finish("partial", "functional_test_unavailable")
             review_warning = False
             if not error and (state or hasattr(model, "align")):
                 review_input = {"task": task, "top": top, "decisions": spec.answers()}
@@ -199,7 +236,7 @@ def run(
                 )
                 save(folder / "code_review.json", report.model_dump())
                 if report.errors and executor.model_based:
-                    # A review alone cannot override two executable traces. Coverage still gates acceptance.
+                    # A review alone cannot override passing simulations. Check coverage next.
                     review_warning = True
                     emit("review_warning", errors=report.errors, action="check_coverage")
                 elif report.errors:
@@ -222,7 +259,21 @@ def run(
                     advisory_error=alignment.get("advisory_error"),
                     file="requirement_alignment.json",
                 )
-                if "error" in alignment or alignment["needs_review"]:
+                if spec.lightweight:
+                    alignment = alignment.copy()
+                    if "error" in alignment or alignment["needs_review"]:
+                        emit(
+                            "alignment_warning",
+                            ids=alignment["needs_review"],
+                            reason=alignment.get("error"),
+                        )
+                    alignment.setdefault("checks", [])
+                    alignment["needs_review"] = [
+                        row["id"]
+                        for row in alignment["checks"]
+                        if not row["advisory"] and row["status"] in ("missing", "contradicted")
+                    ]
+                if (not spec.lightweight and "error" in alignment) or alignment["needs_review"]:
                     reason = alignment.get("error", "requirement_dispute")
                     issue = Diagnostic(stage="alignment", kind="evidence", message=reason)
                     repairs.record(current, method, source, issue, "stop")
@@ -230,13 +281,18 @@ def run(
             if (
                 not error
                 and auto_tb
+                and hasattr(executor, "plan")
                 and not executor.check_coverage(model, task, source, folder, alignment)
             ):
                 error = Diagnostic(stage="coverage", kind="evidence", message="coverage_gap")
             if not error:
                 repairs.record(current, method, source, None, "passed")
                 (directory / "verified.v").write_text(source)
-                reason = "passed_with_review_warning" if review_warning else "all_checks_passed"
+                reason = (
+                    "passed_with_review_warning"
+                    if review_warning or warnings
+                    else "all_checks_passed"
+                )
                 return finish("passed", reason)
 
             if error.stage != getattr(executor, "stage", None):

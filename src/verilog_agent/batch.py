@@ -62,6 +62,8 @@ def run_batch(tasks, model, out: Path, *, max_repairs, timeout, echo=print):
             )
         except Exception as exc:  # noqa: BLE001 - isolate per-task failures, allow Ctrl-C
             result = {"status": "error", "reason": type(exc).__name__}
+        if result.get("failure_report"):
+            echo(f"  {result['directory']}/{result['failure_report']}")
         results.append({"index": task.index, "top": task.top, **result})
         counts[result["status"]] += 1
         save(summary, {"total": len(tasks), "counts": counts, "results": results})

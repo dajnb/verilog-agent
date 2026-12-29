@@ -42,6 +42,8 @@ def launch(model, spec, top, tests, out, max_repairs, timeout, diagnostic_only, 
         auto_tb=auto_tb,
         display=display,
     )
+    if result.get("failure_report"):
+        typer.echo((Path(result["directory"]) / result["failure_report"]).read_text())
     if result["status"] != "passed":
         raise typer.Exit(1)
 
@@ -101,7 +103,7 @@ def demo(
 
 @app.command("run")
 def live(
-    timing_defaults: bool = typer.Option(False, "--timing-defaults/--strict-timing"),
+    timing_defaults: bool = typer.Option(True, "--timing-defaults/--strict-timing"),
     spec: Annotated[Path, typer.Option(exists=True, dir_okay=False)] = EXAMPLES / "spec.txt",
     top: str = "extend8",
     requirements: Path | None = None,
@@ -191,11 +193,12 @@ def extract(
     source_only: bool = typer.Option(
         False, "--source-only", help="Preview run's V4 clauses offline."
     ),
+    detailed: bool = typer.Option(False, "--detailed", help="Use legacy V3 decomposition."),
     resume: Path | None = None,
     answers: Path | None = None,
     out: Path = Path("runs"),
 ):
-    """Extract V3 with the model, preview source clauses offline, or resume a saved plan."""
+    """Extract compact Semantic IR, preview source clauses, or resume a detailed plan."""
     from uuid import uuid4
 
     from .agent import save
@@ -221,6 +224,21 @@ def extract(
 
             path = directory / "requirements.json"
             save(path, source_document(task))
+            typer.echo(str(path))
+            return
+        if not (detailed or resume or answers):
+            from .models import Spec
+            from .semantic_ir.compact import compact
+
+            def ask(*args, **kwargs):
+                return LanguageModel().ask(*args, **kwargs)
+
+            ir, defaults = compact(task, ask, emit)
+            spec = Spec.from_ir(ir).model_copy(
+                update={"timing_defaults": defaults, "lightweight": True}
+            )
+            path = directory / "semantic_ir.json"
+            save(path, spec.artifact(task))
             typer.echo(str(path))
             return
         if resume:

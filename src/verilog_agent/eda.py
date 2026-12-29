@@ -116,6 +116,16 @@ def verify(folder: Path, top: str, benches: list[str], timeout: float, emit) -> 
     # No shell. The only user-controlled Yosys identifier is validated here.
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", top):
         raise ValueError("invalid top module")
+    if not benches:
+        failure = execute(
+            ["iverilog", "-g2012", "-s", top, "-tnull", "dut.v"],
+            folder,
+            "compile_only",
+            timeout,
+            emit,
+        )
+        if failure:
+            return diagnose("compile_only", failure)
     for index, bench in enumerate(benches):
         stage = "smoke" if index == 0 else f"regression{index}"
         error = simulate(folder, bench, stage, timeout, emit)

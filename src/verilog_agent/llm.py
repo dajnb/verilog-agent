@@ -5,10 +5,12 @@ from dotenv import dotenv_values
 from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
 
+from .cycle_model import Logic
 from .generation import DesignPlan, Generated
 from .models import Candidate, Patch, Recovery, Spec
 from .prompts import render as prompt_for
 from .semantic_ir import Corrections, SemanticIR, resolve
+from .semantic_ir.compact import TaskSpec, compact
 from .semantic_ir.plan import Inventory, Projection
 from .semantic_ir.review import Review
 from .semantic_ir.source import Alignment, compare, source_document
@@ -25,7 +27,8 @@ from .verification_planner import (
 class LanguageModel:
     """OpenAI-compatible client. Validate every response locally with Pydantic."""
 
-    def __init__(self, requirements=None, *, timing_defaults=False):
+    def __init__(self, requirements=None, *, timing_defaults=True):
+        self.lightweight = timing_defaults
         self.timing_defaults = timing_defaults
         self.requirements = requirements
         config = {**dotenv_values(".env", interpolate=False), **os.environ}
@@ -67,6 +70,7 @@ class LanguageModel:
                 if schema
                 in (
                     SemanticIR,
+                    TaskSpec,
                     Alignment,
                     Corrections,
                     Inventory,
@@ -77,6 +81,7 @@ class LanguageModel:
                     Trace,
                     Suite,
                     LogicSuite,
+                    Logic,
                     IndependentReview,
                     CycleAudit,
                     CycleSuite,
@@ -88,6 +93,8 @@ class LanguageModel:
                 ],
                 response_format=response_format,
             )
+            if answer.choices[0].finish_reason == "length":
+                raise RuntimeError(f"LLM {schema.__name__}: truncated output")
             return schema.model_validate_json(answer.choices[0].message.content or "")
         except (OpenAIError, ValidationError, IndexError) as exc:
             if isinstance(exc, ValidationError) and schema in (SemanticIR, Corrections):
@@ -107,8 +114,17 @@ class LanguageModel:
                 document["decisions"], ensure_ascii=False
             )
         count = document.get("clock_domains", {}).get("clock_count", {}).get("value", 1)
+        if getattr(self, "lightweight", False):
+            ir, defaults = compact(facts, self.ask, emit, single_clock=str(count) == "1")
+            return Spec.from_ir(ir).model_copy(
+                update={"requirements": document, "timing_defaults": defaults, "lightweight": True}
+            )
         ir, defaults = resolve(
-            facts, self.ask, emit, allow_defaults=self.timing_defaults, single_clock=str(count) == "1"
+            facts,
+            self.ask,
+            emit,
+            allow_defaults=self.timing_defaults,
+            single_clock=str(count) == "1",
         )
         return Spec.from_ir(ir).model_copy(
             update={"requirements": document, "timing_defaults": defaults}

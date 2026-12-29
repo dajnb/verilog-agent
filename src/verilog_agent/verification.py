@@ -12,6 +12,7 @@ from .verification_planner import (
     Vector,
     Vectors,
     VerificationPlan,
+    compact_plan,
     plan_cycles,
     plan_tests,
     review_vectors,
@@ -282,6 +283,7 @@ class VerificationExecutor:
         self.benches = []
         self.startup = []
         self.model_based = False
+        self.unavailable = None
         for index, test in enumerate(tests):
             filename = f"tb{index}.v"
             (directory / filename).write_bytes(test.read_bytes())
@@ -292,13 +294,21 @@ class VerificationExecutor:
         self.quality_file.write_text(json.dumps(quality, indent=2, ensure_ascii=False) + "\n")
 
     def prepare(self, model, task):
+        if self.spec.lightweight and self.benches:
+            # An explicit testbench is authoritative. Do not override it with a guess.
+            self.emit("reference", kind="user_testbench")
+            return
         inputs, outputs, clock = interface(self.spec, self.top)
         kind = select_reference(task, self.spec, inputs, outputs)
         self.model_based = kind == "model"
         patterns = probes(kind, self.spec, inputs)
         reference = kind
         if self.model_based:
-            reference = "cycle_models" if clock else "combinational_models"
+            reference = (
+                "single_rule"
+                if self.spec.lightweight
+                else ("cycle_models" if clock else "combinational_models")
+            )
         feedback = ""
         quality = {
             "reference": reference,
@@ -308,7 +318,17 @@ class VerificationExecutor:
         self.quality_file = self.directory / "verification_quality.json"
         for attempt in range(2):
             try:
-                if self.model_based and clock:
+                if reference == "single_rule":
+                    plan, vectors, rule = compact_plan(
+                        model, task, self.spec, inputs, outputs, clock, feedback
+                    )
+                    (self.directory / "reference_rule.json").write_text(
+                        rule.model_dump_json(indent=2)
+                    )
+                    deferred = []
+                    checks = {"added": [], "witnesses": [], "confidence": "single_model_rule"}
+                    bench = render(self.top, self.spec, plan, vectors)
+                elif self.model_based and clock:
                     plan, vectors, deferred, checks, equations, machines = plan_cycles(
                         model, task, self.spec, inputs, outputs, feedback
                     )
@@ -342,7 +362,9 @@ class VerificationExecutor:
                             json.dumps(equations, indent=2)
                         )
                     else:
-                        vectors = evaluate(kind, self.spec, Vectors(rows=suite.rows), inputs, outputs)
+                        vectors = evaluate(
+                            kind, self.spec, Vectors(rows=suite.rows), inputs, outputs
+                        )
                         plan, vectors, checks = strengthen(
                             kind, self.spec, inputs, outputs, plan, vectors, patterns
                         )
@@ -360,7 +382,12 @@ class VerificationExecutor:
                     witnesses=len(checks["witnesses"]),
                 )
                 break
-            except ValueError as exc:
+            except (ValueError, RuntimeError) as exc:
+                if isinstance(exc, RuntimeError) and not (
+                    reference == "single_rule"
+                    and ("ValidationError" in str(exc) or "truncated" in str(exc))
+                ):
+                    raise
                 quality["rejections"].append(str(exc))
                 quality["status"] = "rejected"
                 self._record_quality(quality)
@@ -443,6 +470,14 @@ class VerificationExecutor:
                 json.dumps(evidence, indent=2, ensure_ascii=False) + "\n"
             )
         self.emit("coverage", total=evidence["total"], missing=evidence["missing"])
+        if self.spec.lightweight:
+            # Log unproved items without treating silence as a functional counterexample.
+            if evidence["missing"]:
+                self.emit("coverage_warning", ids=evidence["missing"])
+            return not any(
+                row["absence_check"] is False or row["port_check"] is False
+                for row in evidence["requirements"]
+            )
         return not evidence["missing"]
 
 
@@ -627,7 +662,7 @@ def coverage(model, task, spec, source, cases, netlist, top, alignment=None):
         and not bindings.get(r["id"])
         and any(p.startswith("/behavior/") for p in r.get("paths", []))
     }
-    if missing:
+    if missing and not spec.lightweight:
         bindings.update(trace_bindings(model, task, lines, missing, retry=True))
     rows = []
     for item in requirements:
@@ -663,7 +698,7 @@ def coverage(model, task, spec, source, cases, netlist, top, alignment=None):
         )
     return {
         "total": len(rows),
-        "trace_rechecked": sorted(missing),
+        "trace_rechecked": [] if spec.lightweight else sorted(missing),
         "simulated_ids": [r["id"] for r in rows if r["passed_cases"]],
         "review_only": [r["id"] for r in rows if not r["passed_cases"]],
         "missing": [r["id"] for r in rows if not r["covered"]],

@@ -31,6 +31,11 @@ Track arithmetic signedness separately. Quote a single literal phrase for behavi
 Do not infer a reset from load. Report reset attributes only for a reset that actually affects state."""
 
 TASKS = {
+    "TaskSpec": """Return a compact Semantic IR JSON from the original request. Keep only
+the external interface and timing. Use null for unspecified values, not invented facts.
+Use direction and concrete bit counts, in declaration order. Separate arithmetic sign from
+port declarations. A load or enable is not a reset. Clock and reset must name scalar inputs.
+Use combinational only for stateless logic. For a clocked design use sequential.""",
     "Inventory": """提取互不重复、可检查的硬件约束。summary 用中文，evidence 逐字连续引用原文。
 覆盖完整接口、参数、时钟、复位、每个行为及验证要求。条件、结果和优先级保留在一起。
 同义项合并，保留独立否定和边界。禁止按条数拆分，禁止把常见做法、默认值或推论写成用户需求。忽略标题、用途、示例引导。接口可按相关端口分组。
@@ -172,6 +177,12 @@ signed(x, width) for two's complement and popcount(x, width) to count set bits.
 Use literal widths 1..256. No other calls, slicing, attribute access, loops or Verilog syntax.
 Python truncates each result to the output width. Mask intermediate results when needed.
 Derive a general function of inputs, never a table keyed by test rows or numeric answers."""
+
+
+TASKS["Logic"] = LOGIC.replace("logic.outputs", "outputs") + """
+Use only input names and exact port bit patterns. Treat packed ranges as integer values:
+the rightmost declared bit is bit 0, even for nonzero declaration bounds.
+Use one expression per output. Derive from the original specification. No candidate RTL is available."""
 
 
 def render(stage, *, mode=None, retry=False, reference="model", examples=None, target=None):

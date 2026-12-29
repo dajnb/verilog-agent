@@ -1,6 +1,7 @@
 """One model request plans cases and stimulus, without seeing candidate RTL."""
 
 from itertools import accumulate
+from random import Random
 
 from pydantic import Field
 
@@ -75,7 +76,7 @@ def plan_tests(model, task, spec, inputs, outputs, clock, reference, feedback, g
         inputs=list(inputs.items()),
         outputs=list(outputs.items()),
         clock=clock,
-        timing=spec.timing_context(),
+        timing=spec.interface()["timing"] if spec.lightweight else spec.timing_context(),
         feedback=feedback,
     )
     plan, deferred = validated_plan(suite, structural, {i for i, _ in requirements})
@@ -243,6 +244,71 @@ def bus_probes(inputs, sequence, case_count):
                 )
             )
     return extra
+
+
+def compact_plan(model, task, spec, inputs, outputs, clock, feedback):
+    """One blind rule derivation. Python owns numbering, expansion and all expected values."""
+    doc = spec.requirements
+    items = doc["requirements"]
+    ids = {r["id"] for r in items}
+    core = {r["id"] for r in items if r["kind"] == "core"}
+    context = {
+        "task": task,
+        "inputs": list(inputs.items()),
+        "outputs": list(outputs.items()),
+        "timing": spec.interface()["timing"],
+        "decisions": spec.answers(),
+        "feedback": feedback,
+    }
+    if clock:
+        suite = model.ask(
+            CycleSuite,
+            prompt_for("CycleSuite"),
+            requirements=[(r["id"], r["summary"]) for r in items],
+            structural_ids=sorted(ids - core),
+            required_ids=sorted(ids),
+            **context,
+        )
+        equations = suite.equations
+        cases = [
+            Scenario(goal=c.goal, ids=tuple(i for i in c.ids if i in core)) for c in suite.cases
+        ]
+        steps = [
+            (n, s.inputs)
+            for n, c in enumerate(suite.cases, 1)
+            for s in c.segments
+            for _ in range(s.repeat)
+        ]
+        if not 4 <= len(steps) <= 128:
+            raise ValueError("Use 4 to 128 clock cycles including repeats")
+        extra = bus_probes(inputs, [row for _, row in steps], len(cases)) if inputs else []
+        if extra:
+            cases.append(Scenario(goal="vary_constant_buses", ids=()))
+            steps.extend((len(cases), v) for v in extra)
+    else:
+        equations = model.ask(Logic, prompt_for("Logic"), **context)
+        cases = [Scenario(goal="truth_table_or_boundary_probes", ids=())]
+        probes = list(boundary_inputs(inputs))
+        if sum(inputs.values()) > 6:
+            rng = Random(0)
+            probes.extend(tuple(rng.getrandbits(w) for w in inputs.values()) for _ in range(12))
+        steps = [(1, v) for v in dict.fromkeys(probes)]
+        if len(steps) == 1:
+            steps *= 2
+        if len(steps) > 128:
+            raise ValueError("Too many independent ports for the automatic test budget")
+    # Coverage mapping is descriptive. Never equate missing IDs with a failed simulation.
+    reviewed = ids.difference(*(c.ids for c in cases))
+    plan = VerificationPlan(cases=tuple(cases), review_only=tuple(sorted(reviewed)))
+    machine = Machine(equations, inputs, outputs)
+    rows = []
+    for (number, stimulus), values in zip(steps, machine.trace(v for _, v in steps), strict=True):
+        if None in values:
+            raise ValueError("Initialize state before observation via reset or load")
+        rows.append(Vector(case=number, inputs=stimulus, expected=values))
+    if clock and len({r.expected for r in rows}) == 1:
+        raise ValueError("Exercise a visible output transition after initialization")
+    return plan, Vectors(rows=tuple(rows)), equations
 
 
 def plan_cycles(model, task, spec, inputs, outputs, feedback):

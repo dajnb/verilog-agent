@@ -13,6 +13,7 @@ class Spec(Record):
     timing: str
     boundaries: str
     ir: SemanticIR | None = None
+    lightweight: bool = Field(default=False, exclude=True)
     requirements: dict | None = None
 
     timing_defaults: dict[str, str] = Field(default_factory=dict)
@@ -37,7 +38,22 @@ class Spec(Record):
             if choice.get("source") == "answer"
         }
 
+    def artifact(self, task):
+        if self.lightweight:
+            return {"schema_version": "1.1", "raw_requirement": task, **self.interface()}
+        return {"schema_version": "1.0", **self.ir.model_dump()}
+
     def interface(self):
+        if self.ir and self.lightweight:
+            return {
+                "module": self.ir.module.value,
+                "ports": [
+                    {k: getattr(p, k).value for k in type(p).model_fields} for p in self.ir.ports
+                ],
+                "arithmetic": self.ir.arithmetic.value,
+                "timing": {k: self.timing_value(k) for k in type(self.ir.timing).model_fields},
+                "defaults": self.timing_defaults,
+            }
         if self.ir:
             return self.ir.model_dump(include={"module", "ports", "arithmetic"}) | {
                 "timing": self.timing_context()
