@@ -86,6 +86,11 @@ def test_unknown_is_a_warning_after_real_simulation(tmp_path):
     result, path = simulate(tmp_path, Offline())
     assert result["status"] == "passed", result
     assert result["verification"]["warnings"]
+    delivery = json.loads((path / result["delivery_json"]).read_text())
+    assert delivery["grade"] == "A" and delivery["verified"]
+    assert delivery["candidate"] == "verified.v"
+    assert delivery["checks"]["synthesis"] == "pass"
+    assert delivery["requirements"][0]["review"] == "ambiguous"
     assert (path / "verified.v").exists()
     assert (path / "round-0/smoke.log").read_text().count("VECTOR_PASS") == 4
 
@@ -102,13 +107,24 @@ def test_missing_tests_and_real_conflicts_cannot_pass(tmp_path, issue):
     result, path = simulate(tmp_path, model)
     assert not (path / "verified.v").exists()
     assert result["repairs"] == 0
+    delivery = json.loads((path / "delivery.json").read_text())
+    assert not delivery["verified"] and delivery["candidate_round"] == 0
+    assert (path / result["candidate"]).read_text() == RTL
     if issue == "invalid":
+        assert delivery["grade"] == "C" and delivery["vectors"] == {}
         assert result["status"] == "partial", result
         assert (path / "round-0/compile_only.log").exists()
         assert (path / "round-0/synthesis.log").exists()
         assert (path / "candidate.v").read_text() == RTL
     else:
         assert result["status"] == "inconclusive", result
+        assert delivery["grade"] == "B"
+        if issue == "mismatch":
+            assert delivery["attribution"]["origin"] == "oracle"
+            assert "synthesis" not in delivery["checks"]
+        else:
+            assert delivery["requirements"][0]["review"] == "contradicted"
+            assert delivery["checks"]["synthesis"] == "pass"
 
 
 def test_failure_reports_the_retained_version(tmp_path):
@@ -133,6 +149,10 @@ def test_failure_reports_the_retained_version(tmp_path):
     )
     root = Path(result["directory"])
     failure = json.loads((root / "failure.json").read_text())
+    assert failure == json.loads((root / "delivery.json").read_text())
+    assert failure["grade"] == "D"
+    assert failure["checks"]["smoke"] == "pass"
+    assert failure["checks"]["regression1"] == "fail"
     assert failure["best_round"] == 1 and failure["repairs"] == 3
     assert not failure["verified"] and not (root / "verified.v").exists()
     assert failure["partial_requirements"][0]["text"].startswith("x=ff -> y=ffff")
@@ -142,3 +162,65 @@ def test_failure_reports_the_retained_version(tmp_path):
     ).read_bytes()
     report = (root / result["failure_report"]).read_text()
     assert "x=ff -> y=ffff" in report and "actual=ff00" in report
+
+
+def test_conflict_keeps_full_vector_and_no_extra_request(tmp_path):
+    class TwoInputs(Offline):
+        calls = 0
+
+        def ask(self, schema, prompt, **kw):
+            self.calls += 1
+            assert schema is Logic
+            return Logic(outputs=(Observation(name="y", expression="a"),))
+
+    model = TwoInputs()
+    header = "module top(input a, b, output y);"
+    rtl = header + "assign y = a ^ b; endmodule"
+    result = run(
+        model,
+        header + " XOR the inputs.",
+        "top",
+        [],
+        tmp_path,
+        seed=rtl,
+        auto_tb=True,
+        display=lambda e: None,
+    )
+    root = Path(result["directory"])
+    delivery = json.loads((root / "delivery.json").read_text())
+    assert model.calls == 1 and delivery["grade"] == "B"
+    assert delivery["vectors"]["inputs"] == {"a": "1'b0", "b": "1'b1"}
+    assert delivery["vectors"]["passed_prefix"] == 2
+    assert not delivery["partial_requirements"]
+    assert (root / "candidate.v").read_text() == rtl
+    assert not (root / "verified.v").exists()
+    replay = CliRunner().invoke(app, ["replay", str(root)])
+    assert (root / "delivery.md").read_text() in replay.stdout
+
+
+def test_clarification_does_not_invent_a_candidate(tmp_path):
+    result = run(
+        Offline(),
+        "module t(input a,output a);",
+        "t",
+        [],
+        tmp_path,
+        auto_tb=True,
+        display=lambda e: None,
+    )
+    assert result["status"] == "need_clarification" and result["grade"] == "C"
+    assert result["candidate"] is None and result["candidate_round"] is None
+    root = Path(result["directory"])
+    assert "当前没有可交付的代码" in (root / "delivery.md").read_text()
+    assert not list(root.glob("*.v"))
+
+
+def test_tool_error_keeps_unverified_source(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result, root = simulate(tmp_path, Offline())
+    assert result["grade"] == "C" and result["status"] == "tool_error"
+    assert (root / result["candidate"]).read_text() == RTL
+    assert not (root / "verified.v").exists()
+    delivery = json.loads((root / "delivery.json").read_text())
+    assert delivery["checks"] == {}
+    assert delivery["attribution"]["origin"] == "tool"

@@ -42,8 +42,7 @@ def launch(model, spec, top, tests, out, max_repairs, timeout, diagnostic_only, 
         auto_tb=auto_tb,
         display=display,
     )
-    if result.get("failure_report"):
-        typer.echo((Path(result["directory"]) / result["failure_report"]).read_text())
+    typer.echo((Path(result["directory"]) / result["delivery_report"]).read_text())
     if result["status"] != "passed":
         raise typer.Exit(1)
 
@@ -185,6 +184,9 @@ def replay(directory: Annotated[Path, typer.Argument()] = Path("runs")):
         path = max(reports, key=lambda p: p.stat().st_mtime_ns).with_name("events.jsonl")
     for line in path.read_text().splitlines():
         display(json.loads(line))
+    delivery = path.with_name("delivery.md")
+    if delivery.is_file():
+        typer.echo(delivery.read_text())
 
 
 @app.command()

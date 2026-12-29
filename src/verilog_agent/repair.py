@@ -79,6 +79,11 @@ def progress(error, folder, executor):
     if not match:
         return (-1, 0)
     gate = 1 + 2 * int(match[3] or 0) + int(not match[1])
+    return gate, vector_prefix(folder, executor, stage)
+
+
+def vector_prefix(folder, executor, stage):
+    """Number of consecutive, ordered vector checks witnessed for this candidate."""
     prefix = 0
     if stage == getattr(executor, "stage", None):
         with (folder / f"{stage}.log").open(errors="replace") as log:
@@ -92,7 +97,7 @@ def progress(error, folder, executor):
                 ):
                     break
                 prefix += 1
-    return gate, prefix
+    return prefix
 
 
 def one_module(source, top):
@@ -122,10 +127,8 @@ class Repairs:
 
     def save(self, status, reason):
         best_round = self.best.number if self.best else None
-        if status == "passed":
+        if status in ("passed", "partial"):
             best_round = self.history[-1]["round"]
-        elif self.best and status != "running":
-            (self.directory / "best_candidate.v").write_text(self.best.source)
         data = {
             "status": status,
             "reason": reason,

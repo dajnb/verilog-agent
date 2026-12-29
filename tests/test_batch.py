@@ -66,5 +66,8 @@ def test_batch_continues_and_summarizes(tmp_path, monkeypatch):
     assert result.exit_code == 1
     assert calls == [(t.spec, t.top, [], True) for t in batch.load_tasks(TASKS)[:3]]
     summary = json.loads(next(tmp_path.glob("batch-*/summary.json")).read_text())
+    first = summary["results"][0]
+    assert first["grade"] == "C" and first["candidate"] is None
+    assert (Path(first["directory"]) / first["delivery_report"]).is_file()
     assert summary["counts"] == {"error": 1, "failed": 1, "passed": 1}
     assert [r["index"] for r in summary["results"]] == [1, 6, 15]

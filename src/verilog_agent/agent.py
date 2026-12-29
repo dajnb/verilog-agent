@@ -6,7 +6,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from .eda import ToolError
-from .failure import write_failure
+from .failure import finalize
 from .generation import audit_code, workflow
 from .models import Diagnostic, Patch, Spec
 from .repair import Repairs, attribute, check_expectation
@@ -127,13 +127,11 @@ def run(
                 ),
                 "warnings": warnings,
             }
-        if status != "passed" and repairs.best and current >= max_repairs and current:
-            write_failure(repairs, executor, status, reason, current, max_repairs)
-            result["failure_report"] = "failure.md"
         if repairs.decisions:
             result["supervisor_decisions"] = len(repairs.decisions)
         if timing_defaults:
             result["timing_defaults"] = timing_defaults
+        finalize(result, max_repairs, repairs, executor, source)
         save(directory / "report.json", result)
         emit("finish", **result)
         return result
@@ -224,7 +222,6 @@ def run(
                 error = executor.verify(folder)
             if not error and executor.unavailable:
                 repairs.record(current, method, source, None, "basic_only")
-                (directory / "candidate.v").write_text(source)
                 return finish("partial", "functional_test_unavailable")
             review_warning = False
             if not error and (state or hasattr(model, "align")):
@@ -287,7 +284,6 @@ def run(
                 error = Diagnostic(stage="coverage", kind="evidence", message="coverage_gap")
             if not error:
                 repairs.record(current, method, source, None, "passed")
-                (directory / "verified.v").write_text(source)
                 reason = (
                     "passed_with_review_warning"
                     if review_warning or warnings

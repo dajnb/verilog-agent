@@ -5,6 +5,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from .agent import run, save
+from .failure import finalize
 
 
 class Task(BaseModel, extra="forbid"):
@@ -61,9 +62,19 @@ def run_batch(tasks, model, out: Path, *, max_repairs, timeout, echo=print):
                 display=lambda event: None,
             )
         except Exception as exc:  # noqa: BLE001 - isolate per-task failures, allow Ctrl-C
-            result = {"status": "error", "reason": type(exc).__name__}
-        if result.get("failure_report"):
-            echo(f"  {result['directory']}/{result['failure_report']}")
+            folder = root / f"error-{task.index}"
+            folder.mkdir()
+            result = {
+                "status": "error",
+                "reason": type(exc).__name__,
+                "directory": str(folder),
+                "repairs": 0,
+                "best_round": None,
+            }
+            finalize(result, max_repairs)
+            save(folder / "report.json", result)
+        if result.get("delivery_report"):
+            echo(f"  {result['grade']} · {result['directory']}/{result['delivery_report']}")
         results.append({"index": task.index, "top": task.top, **result})
         counts[result["status"]] += 1
         save(summary, {"total": len(tasks), "counts": counts, "results": results})
