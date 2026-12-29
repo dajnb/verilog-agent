@@ -5,6 +5,7 @@ from typing import Annotated
 import typer
 
 from .agent import EXAMPLES, Demo, run
+from .guidance import diagnosis, plan_issue
 from .llm import LanguageModel
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
@@ -20,9 +21,11 @@ def display(record):
     elif event == "patch":
         details = f"{record['old']!r} -> {record['new']!r}"
     elif event == "diagnosis":
-        details = f"{record.get('origin', 'unknown')}  {record['kind']}  {record['message']}"
+        details = diagnosis(record)
+    elif event in ("retry_plan", "verification_unavailable"):
+        details = plan_issue(record["reason"])
     elif event == "finish":
-        details = f"{record['status']}  {record['reason']}  {record['directory']}"
+        details = f"{record['status']}  {record['directory']}"
     else:
         details = " ".join(f"{k}={v}" for k, v in record.items() if k not in ("round", "event"))
     typer.echo(f"[{record['round']}] {event:16} {details}")

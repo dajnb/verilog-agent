@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from .guidance import explain, focus_checks
 from .repair import vector_prefix
 from .verification import interface, literal
 
@@ -153,7 +154,7 @@ def _verdict(status, reason, diagnostic, exhausted):
     if status == "error":
         return "C", "任务中断", "请检查停止原因和运行日志，排除异常后重试。"
     if status == "partial" or diagnostic.get("kind") == "verification":
-        return "C", "功能验证不完整", "请提供独立自检测试台（--tb）或修正测试规划后重跑。"
+        return "C", "功能验证不完整", "请调整测试计划后重跑，或用 `--tb` 提供独立的自检测试程序。"
     if status == "inconclusive" or diagnostic.get("origin") == "oracle":
         if reason == "verification_dispute":
             return "B", "验证结果待复核", "复测未能确认原诊断，请检查复现条件和测试台。"
@@ -218,6 +219,11 @@ def finalize(result, limit, repairs=None, executor=None, source=None):
         **_evidence(executor, root / f"round-{number}", diagnostic),
         "history": [{k: h[k] for k in ("round", "method", "outcome")} for h in history],
     }
+    rejections = []
+    if result["reason"] == "functional_test_unavailable":
+        rejections = _read(root / "verification_quality.json").get("rejections", [])
+    data["explanations"] = explain(data, rejections)
+    data["focus_checks"] = focus_checks(data, executor)
     markdown = _render(data, source)
     serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     for name in names:
@@ -229,7 +235,9 @@ def _render(data, source):
     d, checks, vectors = data["attribution"], data["checks"], data["vectors"]
     lines = [
         f"# {data['grade']} · {data['title']}",
-        f"状态 `{data['status']}` · 修复 {data['repairs']}/{data['limit']} 次",
+        f"代码修复 {data['repairs']}/{data['limit']} 次",
+        "",
+        *[f"- {note}" for note in data["explanations"]],
     ]
     if all(k in d for k in ("cycle", "signal", "expected", "actual")):
         where = (
@@ -245,6 +253,12 @@ def _render(data, source):
         elif d.get("input_value"):
             lines.append(f"测试台记录的输入 · `{d['input_value']}`")
     lines += ["", data["advice"], ""]
+    if data["focus_checks"]:
+        lines += ["## 建议优先检查（依据原始需求，尚待验证）", ""]
+        for n, check in enumerate(data["focus_checks"], 1):
+            refs = "、".join(f"R{i}" for i in check["ids"])
+            lines.append(f"{n}. **{refs}** · {check['text']}")
+        lines.append("")
     if source:
         label = "已验证" if data["verified"] else "未通过完整自验"
         lines += [
@@ -284,7 +298,11 @@ def _render(data, source):
     lines += [f"- {s}" for s in data["evidence"]]
     lines += ["", "## 需求证据"]
     rows = [f"- {r['test']} · {r['text']}" for r in data["partial_requirements"] if r["id"] is None]
+    unmapped = 0
     for r in data["requirements"]:
+        if r["simulation"] == "unmapped" and not r["review"] and r["netlist"] is None:
+            unmapped += 1
+            continue
         proof = [
             {
                 "passed": "关联场景通过",
@@ -295,28 +313,41 @@ def _render(data, source):
         ]
         if r["review"]:
             location = "、".join(str(n) for n in r["lines"])
-            proof.append(f"源码审查 {r['review']}" + (f"（第 {location} 行）" if location else ""))
+            review = {
+                "satisfied": "符合",
+                "missing": "未找到实现",
+                "contradicted": "与原文有冲突",
+                "ambiguous": "有歧义",
+            }
+            proof.append(
+                f"源码审查{review.get(r['review'], '待确认')}"
+                + (f"（第 {location} 行）" if location else "")
+            )
         if r["netlist"] is not None:
             proof.append("网表检查通过" if r["netlist"] else "网表不符")
         text = " ".join(r["text"].split())
         rows.append(f"- R{r['id']} · {'，'.join(proof)} · {text}")
+    if unmapped:
+        rows.append(f"- {unmapped} 条原文未关联独立测试场景，不能据此判断功能缺失。")
     lines += rows or ["暂无逐条需求证据。"]
-    warnings = data.get("verification", {}).get("warnings", [])
-    if d or not data["verified"] or data.get("timing_defaults") or warnings:
-        lines += ["", "## 诊断与备注"]
-    if d:
-        lines.append(f"来源 `{d['origin']}` · 阶段 `{d['stage']}` · 类别 `{d['kind']}`")
-        lines.extend(["```text", d["message"].strip(), "```"])
-    if not data["verified"] and data["reason"] != d.get("message"):
-        lines.append(f"停止原因 · {data['reason']}")
-    for warning in warnings:
-        lines.append(
-            f"- 提示 · {warning['stage']} · {warning.get('reason') or warning.get('ids') or warning.get('errors')}"
-        )
     if data.get("timing_defaults"):
+        defaults = {
+            "posedge": "上升沿采样",
+            "negedge": "下降沿采样",
+            "synchronous": "同步复位",
+            "asynchronous": "异步复位",
+            "low": "低电平有效",
+            "high": "高电平有效",
+        }
         lines.append(
-            "时序假设 · " + "，".join(f"{k}={v}" for k, v in data["timing_defaults"].items())
+            "- 默认时序假设 · "
+            + "，".join(defaults.get(v, v) for v in data["timing_defaults"].values())
         )
+    if not data["verified"] or unmapped or data["explanations"]:
+        lines += [
+            "",
+            "原始需求、逐项证据和详细诊断见 `delivery.json`，完整执行日志见 `events.jsonl`。",
+        ]
     if data["history"]:
         lines += ["", "## 执行记录"]
         actions = {
