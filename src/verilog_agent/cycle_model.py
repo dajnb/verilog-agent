@@ -166,6 +166,14 @@ def _value(node, env):
     return result
 
 
+class ExpressionError(ValueError):
+    """The exact leaf that failed the existing expression allowlist."""
+
+    def __init__(self, path, reason):
+        self.path = path
+        super().__init__(str(reason))
+
+
 class Machine:
     def __init__(self, equations, inputs, outputs):
         self.inputs = inputs
@@ -178,9 +186,29 @@ class Machine:
         ):
             raise ValueError("Map every output exactly once")
         names = regs.union(inputs)
-        self.updates = {r.name: (_parse(r.update, names), r.width) for r in registers}
-        expressions = {o.name: _parse(o.expression, names) for o in equations.outputs}
+
+        def parse(text, path):
+            try:
+                return _parse(text, names)
+            except ValueError as exc:
+                raise ExpressionError(path, exc) from exc
+
+        self.updates = {
+            r.name: (parse(r.update, f"registers/{i}/update"), r.width)
+            for i, r in enumerate(registers)
+        }
+        expressions = {
+            o.name: parse(o.expression, f"outputs/{i}/expression")
+            for i, o in enumerate(equations.outputs)
+        }
         self.reads = {name: (expressions[name], width) for name, width in outputs.items()}
+
+    def signature(self, output):
+        """Ignore formatting and parentheses when comparing independent derivations."""
+        return tuple(
+            (name, width, ast.dump(tree))
+            for name, (tree, width) in [*sorted(self.updates.items()), (output, self.reads[output])]
+        )
 
     def trace(self, sequence):
         def read(fields, env):

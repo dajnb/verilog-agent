@@ -5,9 +5,11 @@ from dotenv import dotenv_values
 from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
 
-from .cycle_model import Logic
+from .cycle_model import Equations, Logic
 from .generation import DesignPlan, Generated
 from .models import Candidate, Patch, Recovery, Spec
+from .plan_repair import validate_plan
+from .prompts import CYCLE_SHAPE
 from .prompts import render as prompt_for
 from .semantic_ir import Corrections, SemanticIR, resolve
 from .semantic_ir.compact import TaskSpec, compact
@@ -54,8 +56,12 @@ class LanguageModel:
             # The official API exposes JSON mode. Supply the schema in the prompt.
             response_format = {"type": "json_object"}
             instruction += (
-                "\nReturn exactly one JSON object matching this schema, without fences:\n"
-                + json.dumps(request["schema"], ensure_ascii=False, separators=(",", ":"))
+                CYCLE_SHAPE
+                if self.lightweight and schema is CycleSuite
+                else (
+                    "\nReturn exactly one JSON object matching this schema, without fences:\n"
+                    + json.dumps(request["schema"], ensure_ascii=False, separators=(",", ":"))
+                )
             )
             extra = {"thinking": {"type": "disabled"}}
         elif host.endswith(".aliyuncs.com") and self.model.startswith("qwen3"):
@@ -82,6 +88,7 @@ class LanguageModel:
                     Suite,
                     LogicSuite,
                     Logic,
+                    Equations,
                     IndependentReview,
                     CycleAudit,
                     CycleSuite,
@@ -95,7 +102,10 @@ class LanguageModel:
             )
             if answer.choices[0].finish_reason == "length":
                 raise RuntimeError(f"LLM {schema.__name__}: truncated output")
-            return schema.model_validate_json(answer.choices[0].message.content or "")
+            text = answer.choices[0].message.content or ""
+            if self.lightweight and schema in (CycleSuite, Logic):
+                return validate_plan(schema, text)
+            return schema.model_validate_json(text)
         except (OpenAIError, ValidationError, IndexError) as exc:
             if isinstance(exc, ValidationError) and schema in (SemanticIR, Corrections):
                 raise
@@ -104,6 +114,10 @@ class LanguageModel:
             raise RuntimeError(
                 f"LLM {schema.__name__}: {type(exc).__name__} {code or ''}"
             ) from None
+
+    def review_rule(self, *, clocked, **context):
+        schema, stage = (Equations, "ReviewClock") if clocked else (Logic, "ReviewLogic")
+        return self.ask(schema, prompt_for(stage), **context)
 
     def parse(self, task, emit=lambda *args, **kwargs: None):
         document = source_document(task, self.requirements)

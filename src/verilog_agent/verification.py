@@ -3,7 +3,9 @@
 import json
 import re
 
+from .cycle_model import Machine
 from .eda import check_interface, simulate, verify
+from .models import Diagnostic
 from .prompts import render as prompt_for
 from .reference_model import evaluate, observed, probes, select_reference
 from .semantic_ir.schema import Record
@@ -13,6 +15,7 @@ from .verification_planner import (
     Vectors,
     VerificationPlan,
     compact_plan,
+    derive_vectors,
     plan_cycles,
     plan_tests,
     review_vectors,
@@ -283,6 +286,7 @@ class VerificationExecutor:
         self.benches = []
         self.startup = []
         self.model_based = False
+        self.corroborated = False
         self.unavailable = None
         for index, test in enumerate(tests):
             filename = f"tb{index}.v"
@@ -315,16 +319,23 @@ class VerificationExecutor:
             "on_mismatch": "stop_inconclusive" if self.model_based else "allow_rtl_repair",
             "rejections": [],
         }
+        if reference == "single_rule" and hasattr(model, "review_rule"):
+            quality["on_mismatch"] = "blind_review_once"
         self.quality_file = self.directory / "verification_quality.json"
         for attempt in range(2):
             try:
                 if reference == "single_rule":
                     plan, vectors, rule = compact_plan(
-                        model, task, self.spec, inputs, outputs, clock, feedback
+                        model, task, self.spec, inputs, outputs, clock, feedback, quality
                     )
+                    self.rule = rule
                     (self.directory / "reference_rule.json").write_text(
                         rule.model_dump_json(indent=2)
                     )
+                    if "field_repair" in quality:
+                        self.emit("field_repair", **quality["field_repair"])
+                    if "initialization" in quality:
+                        self.emit("initialization", **quality["initialization"])
                     deferred = []
                     checks = {"added": [], "witnesses": [], "confidence": "single_model_rule"}
                     bench = render(self.top, self.spec, plan, vectors)
@@ -391,7 +402,7 @@ class VerificationExecutor:
                 quality["rejections"].append(str(exc))
                 quality["status"] = "rejected"
                 self._record_quality(quality)
-                if attempt:
+                if attempt or "field_repair" in quality:
                     raise
                 feedback = str(exc)
                 self.emit("retry_plan", reason=feedback)
@@ -422,9 +433,89 @@ class VerificationExecutor:
         if error and error.stage == getattr(self, "stage", None):
             if error.expected is None:
                 return error.model_copy(update={"stage": "testbench"})
-            if self.model_based:
+            if self.model_based and not self.corroborated:
                 return self._conflict(folder, error)
         return error
+
+    def review_conflict(self, model, task, folder, error, supervised):
+        """One blind re-derivation per task. No RTL, old equations, verdict or outputs cross over."""
+        if (
+            self.quality["reference"] != "single_rule"
+            or "review" in self.quality
+            or not hasattr(model, "review_rule")
+        ):
+            return error
+        inputs, outputs, clock = interface(self.spec, self.top)
+        rows = self.vectors.rows
+        cycle = error.cycle
+        if not cycle or not 1 <= cycle <= len(rows) or error.signal not in outputs:
+            return error
+        review = self.quality["review"] = {"cycle": cycle, "signal": error.signal}
+
+        def record(outcome):
+            review["outcome"] = outcome
+            self._record_quality(self.quality)
+            self.emit("conflict_review", **review)
+
+        steps = [(r.case, r.inputs) for r in rows]
+        try:
+            rule = model.review_rule(
+                clocked=bool(clock),
+                task=task,
+                decisions=self.spec.answers(),
+                timing=self.spec.interface()["timing"],
+                inputs=list(inputs.items()),
+                outputs=list(outputs.items()),
+                signal=error.signal,
+                stimulus=[r.inputs for r in rows[:cycle]] if clock else [rows[cycle - 1].inputs],
+            )
+            alternate = derive_vectors(rule, inputs, outputs, steps, clock)
+            bench = render(self.top, self.spec, self.plan, alternate)
+        except (ValueError, RuntimeError) as exc:
+            review["reason"] = str(exc)[:300]
+            record("unavailable")
+            return error
+
+        (self.directory / "review_rule.json").write_text(rule.model_dump_json(indent=2))
+        if alternate == self.vectors:
+            first = Machine(self.rule, inputs, outputs).signature(error.signal)
+            second = Machine(rule, inputs, outputs).signature(error.signal)
+            if first == second:
+                record("duplicate_rule")
+                return error
+            record("rules_agree")
+            if supervised:
+                self.corroborated = True
+                return Diagnostic.model_validate(self.quality["conflict"])
+            return error
+        # A changed oracle cannot invalidate an already witnessed prefix.
+        index = list(outputs).index(error.signal)
+        expected = alternate.rows[cycle - 1].expected[index]
+        if (
+            alternate.rows[: cycle - 1] != rows[: cycle - 1]
+            or not re.fullmatch("[0-9a-fA-F]+", error.actual or "")
+            or int(error.actual, 16) != expected
+        ):
+            record("unresolved")
+            return error
+
+        # Replay every original input in order before promoting an alternative.
+        (self.directory / "review_tb.v").write_text(bench)
+        if simulate(folder, "review_tb.v", "review_sim", self.timeout, self.emit):
+            record("regression_failed")
+            return error
+        simulation_coverage(self.plan, alternate, (folder / "review_sim.log").read_text())
+        for name in ("reference_rule.json", "auto_tb.v", "vectors.json"):
+            (self.directory / ("initial_" + name)).write_bytes((self.directory / name).read_bytes())
+        (folder / "initial_smoke.log").write_bytes((folder / f"{self.stage}.log").read_bytes())
+        self.vectors, self.rule = alternate, rule
+        (self.directory / "reference_rule.json").write_text(rule.model_dump_json(indent=2))
+        (self.directory / "vectors.json").write_text(alternate.model_dump_json(indent=2))
+        (self.directory / "auto_tb.v").write_text(bench)
+        self.quality.update(status="ready", confidence="reviewed_rule")
+        record("alternate_replayed")
+        self.emit("review_warning", reason="独立复核规则通过原始向量回归，仍需留意同源模型误判")
+        return self.verify(folder)
 
     def review_failure(self, task, base):
         """Replay the fixed failing version in isolation. Never update the oracle."""
@@ -438,7 +529,7 @@ class VerificationExecutor:
             inputs, outputs, _ = interface(self.spec, self.top)
             kind = select_reference(task, self.spec, inputs, outputs)
             if kind == "model":
-                return "untrusted_oracle"
+                return "reproduced" if self.corroborated else "untrusted_oracle"
             expected = evaluate(kind, self.spec, self.vectors, inputs, outputs)
             if expected != self.vectors:
                 return "reference_conflict"

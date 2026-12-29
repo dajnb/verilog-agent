@@ -185,11 +185,51 @@ the rightmost declared bit is bit 0, even for nonzero declaration bounds.
 Use one expression per output. Derive from the original specification. No candidate RTL is available."""
 
 
-def render(stage, *, mode=None, retry=False, reference="model", examples=None, target=None):
+TASKS["PlanFix"] = """Repair ONLY fields identified by errors, one edit per path, no leading slash.
+Each value_json must be valid JSON encoded as a string (including JSON quotes for an expression).
+Preserve the specification and input order. For integer expressions use only inputs, old
+registers, bit shifts, masks, comparisons, arithmetic, and Python conditional expressions.
+No indexing, loops, attributes or arbitrary function calls. Do not return the full plan."""
+
+_REVIEW = """Independently reconstruct a general reference from the specification, without seeing any
+implementation or expected answers. Failing inputs identify a boundary to reason through;
+never special-case a vector or a cycle number. Derive each output bit from its declared index
+and pack with the declared right endpoint as bit zero. Check both directions of bit movement.
+For independent enables, derive each affected bit group separately, including simultaneous enables.
+Account for unchanged bits, initialization, priorities, and exact cycle semantics. Return only equations."""
+TASKS["ReviewLogic"] = _REVIEW + "\n" + LOGIC.replace("logic.outputs", "outputs") + """
+Use a bit-by-bit derivation for small bitwise outputs (up to 8 bits). Write a separate
+term for EACH bit, reading bit i as ((x >> i) & 1). Pack the terms with OR and left shifts.
+For example the second-lowest output bit contributes ((term) << 1).
+Do not use a single vector shift shortcut for these small bitwise maps."""
+TASKS["ReviewClock"] = _REVIEW + "\n" + EQUATIONS + """
+For independently updated fields, use disjoint masked terms joined by bitwise OR.
+For each field select its source independently: ((new if enable else old) & mask).
+Apply register-wide priority controls outside the OR. Do not nest field conditionals."""
+
+
+# In JSON mode use a minimal shape for nested plans. The full schema is enforced locally.
+CYCLE_SHAPE = """
+Return just ONE JSON instance. Use this structure, replacing placeholders with real values:
+{"equations":{"registers":[{"name":"r","width":1,"update":"expression"}],
+"outputs":[{"name":"port","expression":"r"}]},
+"cases":[{"goal":"stimulus","ids":[1],"segments":[{"inputs":[0,1],"repeat":1}]}],
+"review_only":[]}
+Use all exact port names and input order. 1..32 registers and cases, 1..12 segments per case.
+Register width 1..256, repeat 1..128. Each expression <=512 characters. No other keys."""
+
+
+def render(stage, *, mode=None, retry=False, reference="model", examples=None, target=None, compact=False):
     """Select bounded examples, never interpolate untrusted task text into the system prompt."""
     sections = [COMMON, f"[{VERSION}/{stage}]", TASKS[stage]]
     if stage in {"DesignPlan", "Generated", "CodeReview"}:
         sections.append(TIMING)
+    if stage == "CycleSuite" and compact:
+        sections.append("""
+Use 4 to 128 cycles TOTAL, preferably 8 to 40. Do not simulate an entire long period.
+Keep state equations short. Use numeric state codes. Split independent state into registers.
+For independent write enables, OR together independently selected masked fields.
+Avoid deeply nested conditionals. Always use unsigned decimal input integers.""")
     shots = EXAMPLES[stage]
     if stage == "DesignPlan":
         sections.append(MODES[mode])

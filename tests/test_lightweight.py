@@ -10,6 +10,7 @@ from verilog_agent.cycle_model import Logic, Observation
 from verilog_agent.generation import CodeReview
 from verilog_agent.llm import LanguageModel
 from verilog_agent.models import Patch
+from verilog_agent.plan_repair import PlanFix
 from verilog_agent.semantic_ir import Clarification
 from verilog_agent.semantic_ir.compact import TaskSpec, from_header
 
@@ -26,6 +27,9 @@ class Offline(Demo):
     alignment = "ambiguous"
 
     def ask(self, schema, prompt, **kw):
+        if schema is PlanFix:
+            assert set(kw["errors"]) == {"outputs/0/expression"}
+            raise RuntimeError("invalid plan could not be corrected")
         if schema is CodeReview:
             return CodeReview(errors=(), warnings=())
         assert schema is Logic and "rtl" not in kw and "candidate" not in kw

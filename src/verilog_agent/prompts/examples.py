@@ -194,3 +194,11 @@ EXAMPLES["CycleAudit"] = (EXAMPLES["CycleSuite"][1], EXAMPLES["CodeReview"][0])
 
 EXAMPLES["TaskSpec"] = EXAMPLES["SemanticIR"][1:]
 EXAMPLES["Logic"] = EXAMPLES["IndependentReview"][:1]
+
+EXAMPLES["PlanFix"] = ((
+    "Only cases/0/segments/0/repeat is invalid; one cycle is needed",
+    '{"edits":[{"path":"cases/0/segments/0/repeat","value_json":"1"}]}',
+    "Changing the inputs, goals, or unrelated rules.",
+),)
+EXAMPLES["ReviewLogic"] = EXAMPLES["Logic"]
+EXAMPLES["ReviewClock"] = EXAMPLES["CycleSuite"][1:]

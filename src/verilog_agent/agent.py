@@ -220,6 +220,8 @@ def run(
                     return finish("failed", "unsupported_rtl")
             else:
                 error = executor.verify(folder)
+                if error and error.stage == "oracle" and error.kind == "conflict":
+                    error = executor.review_conflict(model, task, folder, error, supervised)
             if not error and executor.unavailable:
                 repairs.record(current, method, source, None, "basic_only")
                 return finish("partial", "functional_test_unavailable")

@@ -63,6 +63,10 @@ class Supervisor:
             "actions": [[s["action"], s.get("result")] for s in self.steps],
         }
         # Always keep action constraints, budgets and outcome history intact.
+        if self.executor.corroborated:
+            data["reference_evidence"] = (
+                "Two blind rules agree on all vectors; same provider, not proof"
+            )
         for key, value, size in (
             ("failure", error.message, 280),
             ("task_excerpt", self.task, 420),
@@ -119,6 +123,8 @@ class Supervisor:
             except (RuntimeError, ValueError) as exc:
                 fallback = type(exc).__name__
                 safe = next((a for a in allowed if a in ("patch", "replan")), "stop")
+                if self.executor.corroborated:
+                    safe = "stop"
                 choice = Recovery(action=safe, reason="invalid_decision_fallback", focus="")
             step = {
                 "index": len(self.steps) + 1,

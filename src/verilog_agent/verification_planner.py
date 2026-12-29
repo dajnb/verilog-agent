@@ -1,11 +1,13 @@
 """One model request plans cases and stimulus, without seeing candidate RTL."""
 
+import re
 from itertools import accumulate
 from random import Random
 
 from pydantic import Field
 
-from .cycle_model import Equations, Logic, Machine
+from .cycle_model import Equations, ExpressionError, Logic, Machine
+from .plan_repair import InvalidPlan, repair_fields
 from .prompts import render as prompt_for
 from .semantic_ir.schema import Record
 
@@ -246,8 +248,58 @@ def bus_probes(inputs, sequence, case_count):
     return extra
 
 
-def compact_plan(model, task, spec, inputs, outputs, clock, feedback):
-    """One blind rule derivation. Python owns numbering, expansion and all expected values."""
+def initialize(task, timing, inputs, steps, cases, quality):
+    """Prefix a real control transaction. Never set internal register values or drop stimuli."""
+    if any(len(row) != len(inputs) for _, row in steps):
+        raise ValueError("Wrong input count")
+    quality.pop("initialization", None)
+    control = timing.get("reset")
+    level = timing.get("active_level")
+    if control is None:
+        # Only a declared scalar parallel load is a candidate, never a generic enable.
+        loads = [
+            name
+            for name, width in inputs.items()
+            if width == 1 and re.fullmatch(r"(?:i_)?(?:load|ld|pload)(?:_?n)?", name, re.IGNORECASE)
+        ]
+        prose = re.sub(r"\bmodule\s+\w+\s*\([^;]*?\)\s*;", "", task, flags=re.DOTALL)
+        if len(loads) != 1 or not re.search(r"\bload(?:s|ing)?\b|加载|装载", prose, re.IGNORECASE):
+            return
+        control = loads[0]
+        low = bool(re.search(r"active[ -]?low|低有效", prose, re.IGNORECASE))
+        high = bool(re.search(r"active[ -]?high|高有效", prose, re.IGNORECASE))
+        if high and low:
+            return
+        level = "low" if low or (not high and control.lower().endswith("n")) else "high"
+    if control not in inputs or level not in ("high", "low"):
+        return
+    pos = list(inputs).index(control)
+    active = int(level == "high")
+    added = steps[0][1][pos] != active
+    if all(row[pos] == active for _, row in steps):
+        raise ValueError(f"Include at least one cycle releasing {control}")
+    if added:
+        row = [0] * len(inputs)
+        row[pos] = active
+        cases.insert(0, Scenario(goal=f"initialize via {control}", ids=()))
+        steps[:] = [(1, tuple(row))] + [(n + 1, row) for n, row in steps]
+    quality["initialization"] = {"control": control, "active": active, "added": int(added)}
+
+
+def derive_vectors(equations, inputs, outputs, steps, clock):
+    machine = Machine(equations, inputs, outputs)
+    rows = []
+    for (number, stimulus), values in zip(steps, machine.trace(v for _, v in steps), strict=True):
+        if None in values:
+            raise ValueError("Initialize state before observation via reset or load")
+        rows.append(Vector(case=number, inputs=stimulus, expected=values))
+    if clock and len({r.expected for r in rows}) == 1:
+        raise ValueError("Exercise a visible output transition after initialization")
+    return Vectors(rows=tuple(rows))
+
+
+def compact_plan(model, task, spec, inputs, outputs, clock, feedback, quality):
+    """Spend the one retry on a local correction when a precise path is known."""
     doc = spec.requirements
     items = doc["requirements"]
     ids = {r["id"] for r in items}
@@ -260,15 +312,22 @@ def compact_plan(model, task, spec, inputs, outputs, clock, feedback):
         "decisions": spec.answers(),
         "feedback": feedback,
     }
+    schema = CycleSuite if clock else Logic
+    prompt = prompt_for(schema.__name__, compact=True)
     if clock:
-        suite = model.ask(
-            CycleSuite,
-            prompt_for("CycleSuite"),
+        context.update(
             requirements=[(r["id"], r["summary"]) for r in items],
             structural_ids=sorted(ids - core),
             required_ids=sorted(ids),
-            **context,
         )
+
+    try:
+        suite = model.ask(schema, prompt, **context)
+    except InvalidPlan as exc:
+        if feedback:
+            raise
+        suite = repair_fields(model, schema, exc, context, quality)
+    if clock:
         equations = suite.equations
         cases = [
             Scenario(goal=c.goal, ids=tuple(i for i in c.ids if i in core)) for c in suite.cases
@@ -279,6 +338,7 @@ def compact_plan(model, task, spec, inputs, outputs, clock, feedback):
             for s in c.segments
             for _ in range(s.repeat)
         ]
+        initialize(task, context["timing"], inputs, steps, cases, quality)
         if not 4 <= len(steps) <= 128:
             raise ValueError("Use 4 to 128 clock cycles including repeats")
         extra = bus_probes(inputs, [row for _, row in steps], len(cases)) if inputs else []
@@ -286,7 +346,7 @@ def compact_plan(model, task, spec, inputs, outputs, clock, feedback):
             cases.append(Scenario(goal="vary_constant_buses", ids=()))
             steps.extend((len(cases), v) for v in extra)
     else:
-        equations = model.ask(Logic, prompt_for("Logic"), **context)
+        equations = suite
         cases = [Scenario(goal="truth_table_or_boundary_probes", ids=())]
         probes = list(boundary_inputs(inputs))
         if sum(inputs.values()) > 6:
@@ -300,15 +360,17 @@ def compact_plan(model, task, spec, inputs, outputs, clock, feedback):
     # Coverage mapping is descriptive. Never equate missing IDs with a failed simulation.
     reviewed = ids.difference(*(c.ids for c in cases))
     plan = VerificationPlan(cases=tuple(cases), review_only=tuple(sorted(reviewed)))
-    machine = Machine(equations, inputs, outputs)
-    rows = []
-    for (number, stimulus), values in zip(steps, machine.trace(v for _, v in steps), strict=True):
-        if None in values:
-            raise ValueError("Initialize state before observation via reset or load")
-        rows.append(Vector(case=number, inputs=stimulus, expected=values))
-    if clock and len({r.expected for r in rows}) == 1:
-        raise ValueError("Exercise a visible output transition after initialization")
-    return plan, Vectors(rows=tuple(rows)), equations
+    try:
+        vectors = derive_vectors(equations, inputs, outputs, steps, clock)
+    except ExpressionError as exc:
+        if feedback or "field_repair" in quality:
+            raise
+        path = ("equations/" if clock else "") + exc.path
+        problem = InvalidPlan(suite.model_dump(mode="json"), {path: str(exc)})
+        fixed = repair_fields(model, schema, problem, context, quality)
+        equations = fixed.equations if clock else fixed
+        vectors = derive_vectors(equations, inputs, outputs, steps, clock)
+    return plan, vectors, equations
 
 
 def plan_cycles(model, task, spec, inputs, outputs, feedback):
